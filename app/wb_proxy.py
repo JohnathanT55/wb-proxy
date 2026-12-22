@@ -12533,7 +12533,7 @@ def runtime_settings_view():
         "key_before_hidden": wb_settings.key_before_hidden(ACCOUNTS_DIR),
         "hidden_pages": wb_settings.hidden_pages(ACCOUNTS_DIR),
         "update_check_enabled": wb_settings.update_check_enabled(ACCOUNTS_DIR),
-        "update_repository": wb_settings.update_repository(ACCOUNTS_DIR),
+        "update_repository": wb_updates.configured_repository(ACCOUNTS_DIR),
         "update_check_proxy_slot": wb_settings.update_check_proxy_slot(ACCOUNTS_DIR),
         "update_check_proxy_slots": [
             {

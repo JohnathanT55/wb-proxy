@@ -202,10 +202,10 @@
 
 ## 第 4 章：推荐分阶段维护路线图
 
-- [x] **Phase 0：止血与基线实测**（实测与执行详情见 本地 Phase 0 基线实测记录，2026-12-21 已全部完成）
-  - [x] 已解除 `hub` 与 `panel` 的重复签到/任务/保活冲突：`panel` 侧 `workbuddy2api` 6 项调度开关全关（已重启生效）、`workbuddy-manager` 的 `claim` 已关；`hub` 独占签到/任务/保活，且已关闭 `compose.manager/autoupdate.json` 与 `hub` `settings.json` 中的失效自动更新
+- [x] **Phase 0：止血与基线实测**（2026-12-21 已全部完成）
+  - [x] 已解除 `hub` 与 `panel` 的重复签到/任务/保活冲突：`panel` 侧 `workbuddy2api` 6 项调度开关全关（已重启生效）、`workbuddy-manager` 的 `claim` 已关；`hub` 独占签到/任务/保活，且已关闭宿主机自动更新与 `hub` `settings.json` 中的失效自动更新
   - [x] 在 `hub`（`wb-proxy`，`8788` 端口）执行最小化只读/单条实测：`/v1/models`（Intl 17 / CN 26）、积分与 `CapacityUnit` 检查、CN/Global 对话与 Responses 均 `200`（Anthropic 默认关闭回 `400`）；已核查 `realm_fallback_enabled: true`、`account_max_concurrent: 0`，且两套容器 Token 已分叉
-  - [x] 已查明并修复 [last_result.json](#) 中 `2026-12-21` 自动更新失败根因（GHCR 镜像已删返回 `Error response from daemon: denied`）
+  - [x] 已查明并修复自动更新失败根因（原第三方 GHCR 镜像已下线返回 `denied`）
 - [x] **Phase 1：P0 上游协议与账单补丁**（2026-12-21 已完成，`tests/test_phase1_p0.py` 14/14 单测通过，并已构建 `wb-proxy-local:e5890b9` / `latest` 部署至 Unraid `hub` 实测双区全通）
   - [x] 升级默认版本至 `5.11.3` + `WB_UA_STYLE`（默认单段桌面 UA，`cli` 可切回三段）+ `billing_ua()` 动态跟随版本覆盖 + `/v3/config` 强制三段 CLI UA
   - [x] 过滤 `CapacityUnit=point`，仅统计 `credit` / `credits` / 空（同时覆盖 CN `summary_pkgs`、`free_accs`/`paid_accs` 与 fallback 路径）

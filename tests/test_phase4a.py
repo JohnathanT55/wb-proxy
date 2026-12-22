@@ -319,6 +319,8 @@ class TestPhase4AConcurrencyAndCleanup(unittest.TestCase):
 
     def test_update_repository_version_injection_and_portable_parse(self):
         self.assertEqual(wb_settings.update_repository(self.tmp.name), "")
+        self.assertEqual(wb_updates.configured_repository(self.tmp.name), "JohnathanT55/wb-proxy")
+        self.assertEqual(wb_update_portable.REPO_DEFAULT, "JohnathanT55/wb-proxy")
         self.assertEqual(
             wb_settings.set_update_repository(self.tmp.name, "https://github.com/myuser/my-wb-hub.git"),
             "myuser/my-wb-hub",
@@ -328,14 +330,15 @@ class TestPhase4AConcurrencyAndCleanup(unittest.TestCase):
             wb_settings.set_update_repository(self.tmp.name, "https://evil.example.com/a/b")
 
         wb_settings.set_update_repository(self.tmp.name, "")
-        checker = wb_updates.UpdateChecker(
-            current_version="2.1.3-local.abc",
-            settings_dir=self.tmp.name,
-        )
-        checker._enabled_fn = lambda: True
-        st = checker.check(manual=True)
-        self.assertEqual(st.get("skipped"), "unconfigured")
-        self.assertFalse(st.get("configured"))
+        with mock.patch.object(wb_updates, "DEFAULT_REPOSITORY", ""):
+            checker = wb_updates.UpdateChecker(
+                current_version="2.1.3-local.abc",
+                settings_dir=self.tmp.name,
+            )
+            checker._enabled_fn = lambda: True
+            st = checker.check(manual=True)
+            self.assertEqual(st.get("skipped"), "unconfigured")
+            self.assertFalse(st.get("configured"))
 
         with mock.patch.dict(os.environ, {"WB_VERSION": "2.1.3-local.deadbeef"}):
             self.assertEqual(wb_proxy._resolve_running_version(), "2.1.3-local.deadbeef")

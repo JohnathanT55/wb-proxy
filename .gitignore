@@ -1,8 +1,21 @@
+# Local runtime data & offline backups
 data/
 image/
-unraid-compose/compose.yaml
-metadata/container-inspect.json
-**/__pycache__/
-*.pyc
+app/usage/
+app/accounts/
+app/subbridge-data/
+
+# Local deployment snapshots & server-specific diagnostics
+metadata/
+unraid-compose/
+docs/phase0-baseline-report.md
+
+# Local environment secrets & deploy overrides
 .env
 .env.*
+.env.deploy
+
+# Python caches
+**/__pycache__/
+*.pyc
+*.pyo
