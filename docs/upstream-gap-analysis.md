@@ -183,7 +183,7 @@
   - [x] 升级默认版本至 `5.11.3` + `WB_UA_STYLE`（默认单段桌面 UA，`cli` 可切回三段）+ `billing_ua()` 动态跟随版本覆盖 + `/v3/config` 强制三段 CLI UA
   - [x] 过滤 `CapacityUnit=point`，仅统计 `credit` / `credits` / 空（同时覆盖 CN `summary_pkgs`、`free_accs`/`paid_accs` 与 fallback 路径）
   - [x] 补齐 `/v2` → `/console` 渠道校验兜底、多模态数组 `system` 搬运抢救（含 `400` 响应体缓存与并发槽释放）、assistant `<model_identity>` 与注入身份句清洗
-- [x] **Phase 2：P1 稳定性与协议兼容补丁**（2026-12-21 已完成，`tests/test_phase2_p1.py` + `test_phase1_p0.py` 共 27/27 单测通过，正在部署 Unraid `hub`）
+- [x] **Phase 2：P1 稳定性与协议兼容补丁**（2026-12-21 已完成，`tests/test_phase2_p1.py` + `test_phase1_p0.py` 共 27/27 单测通过，已构建 `wb-proxy-local:e99ef47` / `latest` 部署至 Unraid `hub` 并实测通过）
   - [x] `429 + 6020`（`queue.waiting`）免罚不换号、`11101` 不支持内容直返 400（加入 `MODEL_SCOPED_ERROR_CODES`）
   - [x] 流式 `tool_calls` 空 `id` 保护（`StreamToolCallNormalizer` + `aggregate_stream` + `call_wb_` / `function` 补全）、120s 无有效 `data:` 事件空闲超时（`WB_STREAM_IDLE_TIMEOUT`）+ `SSEHeartbeat` 客户端断连即中止上游
   - [x] Anthropic / Responses 细节补齐（`top_k`、`strict`、`content_filter` → `incomplete`；经核查 `response.in_progress`、孤儿 `function_call_output`、interleaved thinking 原已具备）
