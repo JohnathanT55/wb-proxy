@@ -2025,6 +2025,22 @@ def compensation_already_claimed(data):
     return False
 
 
+def compensation_is_active(data):
+    """True unless upstream compensation-status `data` explicitly marks `active` false."""
+    if not isinstance(data, dict):
+        return False
+    raw_active = data.get("active")
+    if raw_active is None:
+        return True
+    if isinstance(raw_active, bool):
+        return raw_active
+    if isinstance(raw_active, (int, float)):
+        return raw_active != 0
+    if isinstance(raw_active, str):
+        return raw_active.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(raw_active)
+
+
 def _read_http_err_body(exc):
     raw = getattr(exc, "wb_body", None)
     if raw is None:
@@ -2044,8 +2060,11 @@ def compensation_status(account):
             "ok": True,
             "skipped": True,
             "claimed": False,
+            "active": False,
+            "claimable": False,
             "credit_num": 0,
             "title": "",
+            "end_time": "",
             "data": {},
             "msg": "国际版/企业版/API Key无此活动，已跳过",
         }
@@ -2071,8 +2090,11 @@ def compensation_status(account):
             "ok": False,
             "skipped": False,
             "claimed": False,
+            "active": False,
+            "claimable": False,
             "credit_num": 0,
             "title": "",
+            "end_time": "",
             "data": parsed if isinstance(parsed, dict) else {},
             "msg": str(msg)[:200],
         }
@@ -2081,8 +2103,11 @@ def compensation_status(account):
             "ok": False,
             "skipped": False,
             "claimed": False,
+            "active": False,
+            "claimable": False,
             "credit_num": 0,
             "title": "",
+            "end_time": "",
             "data": {},
             "msg": str(exc)[:200],
         }
@@ -2091,8 +2116,11 @@ def compensation_status(account):
             "ok": False,
             "skipped": False,
             "claimed": False,
+            "active": False,
+            "claimable": False,
             "credit_num": 0,
             "title": "",
+            "end_time": "",
             "data": {},
             "msg": "invalid response",
         }
@@ -2101,24 +2129,41 @@ def compensation_status(account):
             "ok": False,
             "skipped": False,
             "claimed": False,
+            "active": False,
+            "claimable": False,
             "credit_num": 0,
             "title": "",
+            "end_time": "",
             "data": payload,
             "msg": str(payload.get("msg") or f"code={payload.get('code')}")[:200],
         }
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     claimed = compensation_already_claimed(data)
+    active = compensation_is_active(data)
     raw_credit = data.get("credit_num") if data.get("credit_num") is not None else data.get("credit")
     credit_num = _safe_int(raw_credit, 0)
     title = str(data.get("title") or "")
+    end_time = str(data.get("end_time") or "")
+    claimable = (not claimed) and active and (credit_num > 0)
+    if claimed:
+        msg = "补偿已领取"
+    elif not active:
+        msg = f"活动已结束（截止 {end_time}）" if end_time else "暂无进行中的补偿活动"
+    elif credit_num > 0:
+        msg = "有可领补偿"
+    else:
+        msg = "暂无可领补偿"
     return {
         "ok": True,
         "skipped": False,
         "claimed": claimed,
+        "active": active,
+        "claimable": claimable,
         "credit_num": credit_num,
         "title": title,
+        "end_time": end_time,
         "data": data,
-        "msg": "补偿已领取" if claimed else ("有可领补偿" if credit_num > 0 else "ok"),
+        "msg": msg,
     }
 
 
@@ -2148,6 +2193,15 @@ def claim_compensation(account, check_status=True, trigger="manual"):
                 "status": "nothing",
                 "credit": 0,
                 "msg": "补偿已领取过",
+            }
+        if status_res.get("active") is False:
+            end_time = str(status_res.get("end_time") or "")
+            return {
+                "ok": True,
+                "status": "nothing",
+                "credit": 0,
+                "msg": (f"补偿活动已结束（截止 {end_time}），无可领补偿"
+                        if end_time else "暂无进行中的补偿活动，无可领补偿"),
             }
     url = BILL_BASE + COMPENSATION_CLAIM_PATH
     try:

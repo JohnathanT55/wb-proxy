@@ -770,6 +770,42 @@ class TestPhase3CompensationAndRegion(_GatewayTestMixin, unittest.TestCase):
         self.assertEqual(res["status"], "nothing")
         self.assertEqual(len(calls), 1)
 
+        # 2b) active=False (ended campaign with historical credit_num) -> not claimable & skips claim POST
+        calls.clear()
+
+        def status_inactive(url, **kw):
+            calls.append(url)
+            return {
+                "code": 0,
+                "data": {
+                    "claimed": False,
+                    "active": False,
+                    "credit_num": 500,
+                    "validity_period": 1,
+                    "end_time": "2026-10-22 23:59:59",
+                },
+            }
+
+        with mock.patch.object(wb_accounts, "http_json", side_effect=status_inactive):
+            st_inactive = wb_tasks.compensation_status(acc)
+            res_inactive = wb_tasks.claim_compensation(acc, check_status=True)
+        self.assertTrue(st_inactive["ok"])
+        self.assertFalse(st_inactive["active"])
+        self.assertFalse(st_inactive["claimable"])
+        self.assertEqual(st_inactive["end_time"], "2026-10-22 23:59:59")
+        self.assertIn("已结束", st_inactive["msg"])
+        self.assertTrue(res_inactive["ok"])
+        self.assertEqual(res_inactive["status"], "nothing")
+        self.assertEqual(res_inactive["credit"], 0)
+        self.assertIn("已结束", res_inactive["msg"])
+        self.assertEqual(
+            calls,
+            [
+                "https://www.codebuddy.cn/billing/meter/compensation-status",
+                "https://www.codebuddy.cn/billing/meter/compensation-status",
+            ],
+        )
+
         # 3) unclaimed -> claim code==0 refreshes credits
         calls.clear()
 
