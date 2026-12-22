@@ -30,9 +30,9 @@ import urllib.request
 
 import wb_settings
 
-# 默认不预置已删除的第三方上游仓库；自建维护可通过设置页 update_repository 或
-# WB_UPDATE_REPO 指定自有 GitHub Release 源（仅允许 owner/repo 形状）。
-DEFAULT_REPOSITORY = ""
+# 默认指向自维护仓库 JohnathanT55/wb-proxy；仍支持通过设置页 update_repository
+# 或环境变量 WB_UPDATE_REPO 覆盖（仅允许 owner/repo 形状）。
+DEFAULT_REPOSITORY = "JohnathanT55/wb-proxy"
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 
 

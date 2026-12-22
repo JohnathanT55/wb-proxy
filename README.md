@@ -1,82 +1,177 @@
-# workbuddy2api-hub (`wb-proxy`) 本地维护与备份仓库
+# wb-proxy
 
-本目录是从 Unraid 服务器完整拷贝的 `workbuddy2api-hub`（容器名 `wb-proxy`）本地快照与后续维护基础。
+**腾讯 WorkBuddy / CodeBuddy 账号池管理面板与 OpenAI 兼容网关（单容器一体化自维护版）**
 
-## 源服务器信息
+一个容器同时搞定「网页后台管理」和「通用大模型接口转发」，不需要拆成多个服务，也没有多套定时任务互相打架的问题。装好后在浏览器里扫码添加自己的账号，就能直接在常见的 AI 聊天软件、编程插件或聚合网关里调用。
 
-- **SSH 连接方式**：
-  ```powershell
-  ssh -F "<path/to/ssh-config>" <remote-host>
-  ```
-- **Compose 项目目录**：`<compose-dir>/`
-- **持久化数据目录**：`<data-dir>/`
-  - `accounts/` → 容器 `/app/accounts`
-  - `usage/` → 容器 `/app/usage`
-  - 匿名卷 `<volume-id>` → 容器 `/app/subbridge-data`（备份时为空）
+仓库地址：<https://github.com/JohnathanT55/wb-proxy>
 
-## 当前部署镜像快照
+> **重要声明（使用前请先阅读）**
+>
+> 本项目仅供**个人学习、研究以及个人或亲友自愿授权账号的自用管理**。严禁用于批量注册、接码刷号、账号交易、代注册、商业转售或任何规避平台风控的用途。详情请见文末「免责声明」。
 
-- **容器名称**：`wb-proxy`（ID `<container-id>`）
-- **镜像标签**：`wb-proxy-local:latest`
-- **版本 / 提交**：`v2.1.3` / `5a95e48859930a0a68e6047025a39fd8142128ad`
-- **镜像摘要**：`sha256:0e813e7e04988d63a0b4a8c3e27f42c626241b13865f1b084185256ffb12fe55`
-- **基础镜像**：`python:3.11.18-alpine`（`linux/amd64`）
-- **监听端口**：`8788:8788`
-- **时区**：`Asia/Shanghai`
-- **启动命令**：`python -m wb_proxy --host 0.0.0.0 --lan`
+---
 
-## 目录结构
+## 界面预览
 
-```text
-<workspace>/wb-proxy\
-├── app\                  # 容器 /app 应用代码与运行资产（wb_*.py、dashboard.html、bin/、licenses/、catalog/）
-├── data\                 # 宿主机持久化数据快照（accounts/、usage/ 及空的 subbridge-data/）
-├── docs\                 # 维护审查文档（upstream-gap-analysis.md）
-├── unraid-compose\       # Unraid Compose Manager 项目目录完整副本（已排除 .compose.lock）
-├── image\                # 离线 Docker 镜像备份：workbuddy2api-hub-v2.1.3-5a95e488.tar.gz
-├── metadata\             # inspect、history、diff、pip freeze 与 checksums.sha256
-├── Dockerfile            # 按源镜像历史重建的 Dockerfile（保留 wb-tls-bridge 的 +x 权限）
-├── requirements.txt      # 运行依赖（PyYAML==6.0.3）
-├── .dockerignore         # 避免将 data/、image/、metadata/、unraid-compose/、app/catalog/ 打入镜像
-├── .gitignore            # 避免敏感凭证与大体积备份误提交到 Git
-└── README.md             # 本说明文档
-```
+### 总览看板
+一眼看清国内版 / 国际版出口状态、总积分余额、调用量与成功率，一键切换默认出口。
 
-## 安全提示
+![总览看板](docs/images/dashboard-overview.png)
 
-以下文件/目录包含真实账号凭证、实时 `API_KEY` 或大体积离线备份，已在 `.gitignore` 与 `.dockerignore` 中排除，切勿上传至公开仓库或直接暴露：
+### 账号管理
+支持 OAuth 扫码登录、导入导出、按区筛选、拖拽排序、常显备注，以及单号「只转发（跳过任务）」独立控制。
 
-- `data/`（尤其是 `data/accounts/*.json`）
-- `unraid-compose/compose.yaml`（含 `API_KEY`）
-- `metadata/container-inspect.json`（`Config.Env` 含 `API_KEY`）
-- `image/`（离线镜像归档）
+![账号管理](docs/images/dashboard-accounts.png)
 
-## 维护文档
+### 自动化保活与日常福利
+后台定时保活防掉登，支持国际版每日活跃打卡，以及国内版加油站签到、猫猫旅行、成长抽奖、夜猫子任务一键执行。
 
-- [MEDIA_GUIDE.md](docs/MEDIA_GUIDE.md)：媒体与生视频 OpenAI 兼容接口调用指南（`/v1/media/models`、生图/改图、异步视频轮询、积分预估字段与安全限制）。
-- [upstream-gap-analysis.md](docs/upstream-gap-analysis.md)：`wb-proxy v2.1.3` 与 `workbuddy2api + workbuddy-manager v2.12.8` 的全维度差距审查、Unraid 现场故障根因（签到 429 与 `no_healthy_account`）、第一/二层改动清单、暂缓项与分阶段路线图。
-- [upstream-gap-analysis.md](docs/upstream-gap-analysis.md)：Phase 0 基线实测报告（`wb-proxy` 双区接口连通性、Token 分叉哈希比对、积分包裹 `CapacityUnit` 检查、三处重叠调度与自动更新报错根因）。
+![自动化保活与日常福利](docs/images/dashboard-tasks.png)
 
-## 待关注事项
+### 系统设置
+常用功能均可在网页里可视化调整，覆盖管理员密码、多 Key 分流、模型映射、并发上限、故障预警与上游监控。
 
-- `unraid-compose/last_result.json` 记录了 `2026-12-21T02:00:04-05:00` 的一次 `update` 操作失败（`exit_code: 1`）。
-- `unraid-compose/last_cmd.log` 目前保留的是 `2026-12-07 03:01:13` 的 `up` 成功日志；后续维护时建议在 Unraid 上排查自动更新失败原因。
+![系统设置](docs/images/dashboard-settings.png)
 
-## 常用维护命令
+---
 
-### 1. 从离线备份恢复镜像
+## 它能帮你做什么
+
+### 1. 网页里轻松管账号
+- **扫码即用**：打开网页后台，扫码就能把国内版或国际版账号加进池子，也支持导入导出和静态 API Key。
+- **拖拽排序与常显备注**：可以给每个号写上直观备注（比如「主力号」「备用号」），直接拖拽调整列表显示顺序。
+- **余额与到期一目了然**：自动过滤掉不能用于对话的资源点，把同一天到期的多个积分包自动合并统计，支持单号一键刷新积分，7 天以上没用过的号也会给出温和提示。
+
+### 2. 自动保活、签到与日常福利（全部可按需开关）
+- **定时保活防掉登**：后台会按安全节奏提前刷新登录态，减少频繁重新扫码；连续失效时会第一时间标记「需重登」。
+- **国内版福利自动化**：支持国内版每日签到、成长任务、猫猫旅行、夜猫子任务，以及官方故障算力补偿自动/一键领取。
+- **国际版地区与试用包**：支持国际版新号地区信息完善与一次性 Trial 加油包激活。
+- **按账号独立控制**：每个账号都可以单独设为「只用来转发对话、不跑日常任务」（不影响保活）。
+
+### 3. 像用官方 OpenAI 一样接入任意客户端
+- **主流接口全兼容**：支持 OpenAI 对话（`/v1/chat/completions`、`/v2/chat/completions`）、Responses API（`/v1/responses`）以及按需开启的 Anthropic 接口（`/v1/messages`）。
+- **干净的模型名称**：直接输出简洁的模型名，不额外强行加地区前缀，接入下游聚合工具（如 CPA、One-API 等）时不用反复改名。
+- **国内 / 国际灵活分流**：可单独指定区，也可以开启跨区负载均衡（国内优先或双区合并），并支持给每个区单独设置并发上限，避免个别长请求把所有通道挤满。
+- **兼容各种客户端习惯**：自动修正过大的输出长度参数、兼容不同格式的图片消息，还可以按需开启「当模型只输出思考过程没吐正文时，自动把思考内容填进正文」。
+- **画图与生成视频**：内置兼容 OpenAI 的文生图、改图和异步生视频接口（完整用法见 [媒体与视频调用指南](docs/MEDIA_GUIDE.md)）。
+
+### 4. 省心的排障与巡检工具
+- **响应速度拆分统计**：后台自动分开记录「首帧响应（TTFB）」和「首字吐出（TTFT）」耗时，以及每个模型、每个账号的调用量与积分消耗。
+- **异常预警中心**：账号失效、触发限流熔断或被平台限制时，告警会持久保存在面板顶部，重启容器也不会丢。
+- **按需抓包回放（Trace Tap）**：平时默认关闭不占性能；遇到某次对话异常时一键打开，可对比查看客户端发来的内容和实际转发给上游的内容。
+- **上游改版监控（Watchdog）**：可选开启定时巡检，发现官网页面或接口结构大改、或出现新的补偿活动时，通过邮件（SMTP）或 QQ（AstrBot）发通知提醒。
+- **日志自动瘦身**：用量日志达到设定大小或天数后自动压缩归档并清理旧文件，长期运行不撑爆硬盘。
+
+---
+
+## 快速开始（Docker Compose，推荐）
+
+只需具备一台安装了 Docker 的电脑、NAS（如 Unraid、群晖、飞牛等）或 Linux 服务器。
+
+### 第一步：拉取代码并准备配置文件
+
 ```bash
-gzip -dc image/workbuddy2api-hub-v2.1.3-5a95e488.tar.gz | docker load
+git clone https://github.com/JohnathanT55/wb-proxy.git
+cd wb-proxy
+cp compose.example.yaml compose.yaml
 ```
 
-### 2. 在本地按当前 `app/` 重新构建镜像
-```powershell
-docker build --platform linux/amd64 -t workbuddy2api-hub:local .
-```
-（`Dockerfile` 已使用 `COPY --chmod=755` 确保 Windows 上构建时 `app/bin/wb-tls-bridge` 保持可执行权限。）
+### 第二步：修改你的访问密钥（API Key）
 
-### 3. 对比 Unraid 当前线上文件校验值
-```powershell
-ssh -F "<path/to/ssh-config>" <remote-host> 'docker exec wb-proxy sh -c "cd /app && find wb_*.py dashboard.html bin licenses catalog -type f | sort | xargs sha256sum"'
+用文本编辑器打开 `compose.yaml`，把 `API_KEY` 里的占位内容改成你自己设的一串复杂随机字符（以后 AI 客户端连进来都要填它）：
+
+```yaml
+environment:
+  API_KEY: "换成你自己的随机密钥"
+  TZ: "Asia/Shanghai"
 ```
-将输出与 `metadata/checksums.sha256` 比对即可识别线上漂移。
+
+### 第三步：一键构建并启动
+
+```bash
+docker compose up -d --build
+```
+
+启动完成后，验证服务是否正常运行：
+
+```bash
+curl http://127.0.0.1:8788/health
+```
+
+看到返回 `"ok": true` 就说明启动成功了。
+
+### 第四步：打开网页后台并添加账号
+
+1. 在浏览器访问：`http://你的服务器IP:8788/`
+2. 首次登录网页后台的默认密码为 `admin`，**进入后请立刻在「设置」里修改管理员密码**。
+3. 在「账号」页面点击添加账号，扫码登录即可自动加入可用池。
+
+---
+
+## 如何接入常见 AI 客户端
+
+几乎所有支持「自定义 OpenAI 接口」的客户端（如 ChatBox、Cherry Studio、NextChat、LobeChat、Cursor、各类聚合网关等）都可以直接连：
+
+| 填写项 | 填写内容 |
+| --- | --- |
+| **接口地址（Base URL）** | `http://你的服务器IP:8788/v1` |
+| **API Key** | 你在 `compose.yaml` 里设的 `API_KEY`（或在面板「密钥管理」里新建的独立 Key） |
+| **模型列表** | 点击客户端里的「获取模型」自动拉取，直接选即可 |
+
+> 小技巧：如果你想把国内版和国际版分开给不同渠道使用，可以在面板「密钥管理」里分别新建两个 Key，一个绑定国内版、一个绑定国际版，两边依然保持干净的模型名。
+
+---
+
+## 常用配置项说明（环境变量）
+
+大多数配置都可以直接在网页后台的「设置」里点鼠标改完立刻生效；以下环境变量主要用于 Docker 启动时指定基础参数：
+
+| 环境变量 | 默认值 | 白话说明 |
+| --- | --- | --- |
+| `PORT` | `8788` | 网页后台和 API 共用的端口号 |
+| `API_KEY` | *(留空自动生成)* | 外部客户端访问接口用的主密钥 |
+| `TZ` | `Asia/Shanghai` | 时区设置，影响每日签到和统计分界时间 |
+| `WB_UPDATE_REPO` | `JohnathanT55/wb-proxy` | 面板检查新版本时查询的 GitHub 仓库 |
+| `WB_STREAM_IDLE_TIMEOUT` | `120` | 流式回复卡住多少秒没有新内容就自动断开重来 |
+| `WB_UA_STYLE` | `desktop` | 模拟客户端标识风格（一般保持默认即可） |
+
+---
+
+## 日常使用与维护避坑指南
+
+1. **千万不要让两套程序同时管同一批账号**
+   - 如果你同时部署了别的 WorkBuddy 面板或签到工具，请只保留这一边开启定时签到、任务和保活。登录刷新凭证是一次性的，两边同时刷新会互相踢掉线，导致频繁重新扫码。
+2. **升级容器时务必保留挂载目录**
+   - `compose.yaml` 里挂载的 `./data/accounts`（账号凭证与设置）和 `./data/usage`（用量记录）是你的核心数据，重建容器时只要不删这两个文件夹，所有配置和登录态都会完整保留。
+3. **看到账号提示「需重登」或「已限制」怎么办**
+   - 提示「需重登」：直接点该账号的「重新登录」扫码覆盖即可（系统会校验是不是同一个号，不会误覆盖别的号）。
+   - 提示「已封禁 / 受限」：说明上游暂时限制了该账号，系统会自动停用它；请勿反复硬试，待官方恢复后再手动重新启用。
+4. **并发卡顿或报忙怎么调**
+   - 如果同时发很多长对话导致某个区拥堵，可在「设置 → 账号并发上限」里单独给 `CN` 或 `Intl/Global` 设上限，并适当加大排队等待秒数。
+5. **不要把真实配置文件传到网上**
+   - 本仓库的 `.gitignore` 已经默认忽略了 `data/`、`.env` 等敏感目录，自己备份或二次上传时也请务必检查不要包含 `accounts/*.json` 和真实 `API_KEY`。
+
+---
+
+## 更多文档与开发说明
+
+- [更新日志（CHANGELOG.md）](CHANGELOG.md)：记录各版本新增功能与问题修复。
+- [媒体与生视频调用指南（docs/MEDIA_GUIDE.md）](docs/MEDIA_GUIDE.md)：文生图、改图与异步生成视频的详细调用方法。
+- [上游协议审查与维护路线图（docs/upstream-gap-analysis.md）](docs/upstream-gap-analysis.md)：面向维护者的详细技术对比与迭代记录。
+
+如果你熟悉 Python 并想在本地修改代码，运行全套单元测试确认无误：
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+如果使用 PowerShell 远程构建部署到自己的服务器，仓库内也提供了参数化的 [scripts/deploy-hub.ps1](scripts/deploy-hub.ps1)（通过环境变量 `WB_DEPLOY_HOST`、`WB_COMPOSE_DIR` 和可选的 `WB_SSH_CONFIG` 指定目标主机）。
+
+---
+
+## 免责声明与合规须知
+
+1. 本项目为非官方的开源个人维护工具，与腾讯及 WorkBuddy / CodeBuddy 官方无任何隶属、合作或背书关系。
+2. 本项目仅限用于学习研究以及管理**您本人或经明确授权的亲友账号**，严禁将其用于批量注册、盗号、接码、账号买卖、商业转售、高频压测或任何违反目标平台服务条款及当地法律法规的行为。
+3. 目标平台随时可能调整接口协议、计费规则或加强风控策略。使用本项目产生的一切风险与后果（包括但不限于账号受限、封禁、积分损失、服务中断或数据丢失）均由使用者自行承担，本项目作者与维护者不承担任何直接或连带责任。

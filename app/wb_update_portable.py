@@ -22,7 +22,7 @@ import time
 import urllib.request
 import zipfile
 
-REPO_DEFAULT = ""
+REPO_DEFAULT = "JohnathanT55/wb-proxy"
 UPDATES_DIR = "updates"
 STATUS_NAME = "status.json"
 MANIFEST_NAME = "release-manifest.json"
