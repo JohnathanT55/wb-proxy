@@ -51,7 +51,9 @@ def _proxy_module():
 # 只有 [22]），间隔 24 小时；旧代码写死 7200 秒（2 小时），于是只有到期时刻
 # 恰好落在 20:00~22:00 的账号能提前续上，其余 ~92% 的到期时刻都要先在过期
 # 状态下待 0~24 小时，期间所有上游请求都是 401。
-KEEPALIVE_LEAD_DEFAULT_HOURS = 48.0
+KEEPALIVE_LEAD_DEFAULT_HOURS = 72.0
+KEEPALIVE_MAX_AGE_DAYS = 14.0
+KEEPALIVE_NO_EXP_THROTTLE_HOURS = 24.0
 KEEPALIVE_LEAD_MIN_HOURS = 1.0
 KEEPALIVE_LEAD_MAX_HOURS = 24.0 * 30
 
@@ -70,13 +72,8 @@ def keepalive_lead_seconds():
     return hours * 3600
 
 
-def keepalive_due(expires_at, now=None, lead=None):
-    """Token 是否该续期。
-
-    expires_at <= 0 表示拿不到到期时间（opaque token，或上游回执里没有
-    expiresAt），此时无法判断剩余寿命，按「该续」处理 —— 这正是保活的意义。
-    旧代码写成 `if exp and ...`，这类账号因此永远不会被续期。
-    """
+def keepalive_due(expires_at, now=None, lead=None, last_refresh_at=None):
+    """Token 是否该续期（72h 提前量 + 14 天保底 + 无到期时间 24h 节流，防 429）。"""
     if lead is None:
         lead = keepalive_lead_seconds()
     if now is None:
@@ -85,9 +82,19 @@ def keepalive_due(expires_at, now=None, lead=None):
         exp = float(expires_at or 0)
     except (TypeError, ValueError):
         exp = 0.0
+    try:
+        last_ref = float(last_refresh_at or 0)
+    except (TypeError, ValueError):
+        last_ref = 0.0
     if exp <= 0:
+        if last_ref > 0 and (now - last_ref) < KEEPALIVE_NO_EXP_THROTTLE_HOURS * 3600:
+            return False
         return True
-    return (exp - now) < lead
+    if (exp - now) < lead:
+        return True
+    if last_ref > 0 and (now - last_ref) >= KEEPALIVE_MAX_AGE_DAYS * 86400:
+        return True
+    return False
 
 
 class Scheduler:
@@ -470,7 +477,7 @@ class Scheduler:
             # 1. 检查 Token 剩余寿命（低于提前量就刷新保活）
             if run_keepalive:
                 exp = acc.expires_at or 0
-                if keepalive_due(exp):
+                if keepalive_due(exp, last_refresh_at=getattr(acc, "last_refresh_at", 0)):
                     if exp:
                         left = int(exp - time.time())
                         detail = f"剩余 {left}s" if left > 0 else f"已过期 {-left}s"
@@ -482,6 +489,7 @@ class Scheduler:
                         self.log(f"✓ 账号 [{uid8}] Token 自动保活刷新成功")
                     else:
                         self.log(f"! 账号 [{uid8}] Token 保活刷新失败: {acc.last_error}")
+                    time.sleep(1.0)
 
             # 2. 如果是国内版账号，检查每日签到与猫猫旅行
             if acc.realm == "cn" and task_active:

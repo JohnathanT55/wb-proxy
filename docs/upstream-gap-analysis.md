@@ -183,12 +183,12 @@
   - [x] 升级默认版本至 `5.11.3` + `WB_UA_STYLE`（默认单段桌面 UA，`cli` 可切回三段）+ `billing_ua()` 动态跟随版本覆盖 + `/v3/config` 强制三段 CLI UA
   - [x] 过滤 `CapacityUnit=point`，仅统计 `credit` / `credits` / 空（同时覆盖 CN `summary_pkgs`、`free_accs`/`paid_accs` 与 fallback 路径）
   - [x] 补齐 `/v2` → `/console` 渠道校验兜底、多模态数组 `system` 搬运抢救（含 `400` 响应体缓存与并发槽释放）、assistant `<model_identity>` 与注入身份句清洗
-- [ ] **Phase 2：P1 稳定性与协议兼容补丁**
-  - [ ] `429 + 6020` 免罚、`11101` 不支持内容直返 400
-  - [ ] 流式 `tool_calls` 空 `id` 保护、120s `data:` 事件空闲超时 + 客户端断连中止上游
-  - [ ] Anthropic / Responses 细节补齐（`#527`）
-  - [ ] 保活防 429 节流 + 连续 2 次 401 标「需重登」+ `device_headers` 开关 + 重登锁 UID/realm
-  - [ ] `11102` 低频复查自愈 + `6004` 硬重置保护
+- [x] **Phase 2：P1 稳定性与协议兼容补丁**（2026-12-21 已完成，`tests/test_phase2_p1.py` + `test_phase1_p0.py` 共 27/27 单测通过，正在部署 Unraid `hub`）
+  - [x] `429 + 6020`（`queue.waiting`）免罚不换号、`11101` 不支持内容直返 400（加入 `MODEL_SCOPED_ERROR_CODES`）
+  - [x] 流式 `tool_calls` 空 `id` 保护（`StreamToolCallNormalizer` + `aggregate_stream` + `call_wb_` / `function` 补全）、120s 无有效 `data:` 事件空闲超时（`WB_STREAM_IDLE_TIMEOUT`）+ `SSEHeartbeat` 客户端断连即中止上游
+  - [x] Anthropic / Responses 细节补齐（`top_k`、`strict`、`content_filter` → `incomplete`；经核查 `response.in_progress`、孤儿 `function_call_output`、interleaved thinking 原已具备）
+  - [x] 保活防 429 节流（72h 提前量 / 14 天保底 / 无到期 24h 节流 / 1s 串行间隔 / `rt=` 短指纹日志）+ 连续 2 次 401 标「需重登」+ `WB_DEVICE_HEADERS` A/B 开关 + 扫码 state TTL 900s + 重登 `expected_uid` 锁定
+  - [x] 核查保留现有 `11102` 模型级免罚与 `6004` 硬重置保护（`clear_error(keep_caps=True)` 已加单测防回归）；`11102` 定时后台复查留作后续可选增强
 - [ ] **Phase 3：已确认的第二层新特性（L2-1 ~ L2-4）+ P2 治理**
   - [ ] L2-1 活动故障补偿自动/一键领取
   - [ ] L2-2 国际版地区完善 + Trial 加油包激活

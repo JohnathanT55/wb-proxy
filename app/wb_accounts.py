@@ -1,6 +1,7 @@
 import re
 import base64
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -432,6 +433,12 @@ def api_key_id(token):
     return re.sub(r"[^A-Za-z0-9_-]", "", text)
 
 
+def device_headers_enabled():
+    """Toggle X-Machine-ID / X-Session-ID billing headers (WB_DEVICE_HEADERS=hub|off, #516)."""
+    raw = str(os.environ.get("WB_DEVICE_HEADERS", "hub") or "hub").strip().lower()
+    return raw not in ("off", "0", "false", "no")
+
+
 def is_credit_unit(unit):
     """Only count dialogue credit packages ('credit'/'credits'/empty); exclude 'point' resource packs (#534/#535)."""
     return str(unit or "").strip().lower() in ("", "credit", "credits")
@@ -451,7 +458,7 @@ def is_api_key_token(token):
 TIER_TTL_SECONDS = 24 * 3600.0
 
 LOGIN_PENDING = 11217
-LOGIN_TTL_SECONDS = 600
+LOGIN_TTL_SECONDS = 900  # 15 min: accommodates phone+SMS verification delays
 # proxySlot value asking start_login to pick a random free proxy slot.
 LOGIN_SLOT_AUTO = "auto"
 
@@ -1196,6 +1203,8 @@ class Account(object):
         # 国内版每天一次的「对话活跃上报」（点亮官方 growth 连登/热力墙）上次
         # 成功的时刻；与 lastCheckin 同款：只按「今天成功过没有」做闸门。
         self.last_activity_report = data.get("lastActivityReport") or None
+        self.last_refresh_at = float(data.get("lastRefreshAt") or 0.0)
+        self._credits_401_streak = 0
         # 上游「窗口额度用满」的记录（429 / code 6004）：model -> {"at": 撞线时刻,
         # "reset": 上游给的恢复时刻}。**持久化**（与其它节流窗口不同）：重启后
         # 仍然知道这个组合在恢复时间内，不用等下一次撞线才重新发现。
@@ -1326,6 +1335,7 @@ class Account(object):
             "lastCheckin": self.last_checkin,
             "lastDailyChat": self.last_daily_chat,
             "lastActivityReport": self.last_activity_report,
+            "lastRefreshAt": self.last_refresh_at,
             # 持久化：6004 的恢复时间是上游给的事实，重启后仍然成立（见 __init__）。
             "modelCaps": {mid: dict(entry) for mid, entry in self.model_caps.items()},
         }
@@ -1448,6 +1458,7 @@ class Account(object):
             "lastCheckin": self.last_checkin,
             "lastDailyChat": self.last_daily_chat,
             "lastActivityReport": self.last_activity_report,
+            "lastRefreshAt": self.last_refresh_at,
             "canCheckin": self.realm == "cn" and not self.uses_enterprise_billing(),
             "canDailyChat": self.realm == "intl",
             "canReportActivity": (self.realm in ("cn", "intl")
@@ -2151,9 +2162,10 @@ class Account(object):
                 "X-CodeBuddy-Request": "1",
                 "Accept-Language": "en-US" if self.realm == "intl" else "zh-CN",
                 "X-Request-ID": generate_request_id(self.uid),
-                "X-Machine-ID": derive_id(self.uid, "machine"),
-                "X-Session-ID": session_id(self.uid),
             }
+            if device_headers_enabled():
+                headers["X-Machine-ID"] = derive_id(self.uid, "machine")
+                headers["X-Session-ID"] = session_id(self.uid)
             # 静态 API Key：与 chat 链路口径一致，两个鉴权头都发。计费端点
             # 本身任一个都认，但统一形态省得两条路径各写一套。
             if self.is_api_key:
@@ -2292,6 +2304,7 @@ class Account(object):
             return False
         cfg = get_realm_config(self.realm)
         url = cfg["chat_upstream"] + REFRESH_PATH
+        rt_fp = hashlib.sha256(str(self.refresh_token).encode("utf-8")).hexdigest()[:8]
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
@@ -2315,21 +2328,25 @@ class Account(object):
             err_msg = str(exc)
             if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
                 self.token_expired = True
-                self._set_last_error("登录已过期 (HTTP 401)，请重新登录")
+                self._set_last_error("登录已过期 (HTTP 401, rt=%s)，请重新登录" % rt_fp)
             else:
-                self._set_last_error("refresh failed: %s" % exc)
+                self._set_last_error("refresh failed (rt=%s): %s" % (rt_fp, exc))
             return False
         data = (payload.get("data") or {})
         data = data.get("data") or data
         token = data.get("accessToken")
         if not token:
             self.token_expired = True
-            self._set_last_error("refresh returned no token (%s)" % payload.get("msg"))
+            self._set_last_error("refresh returned no token (rt=%s, %s)" % (rt_fp, payload.get("msg")))
             return False
         self.access_token = token
         self.refresh_token = data.get("refreshToken") or self.refresh_token
         self.expires_at = jwt_exp(token) or self.expires_at
+        self.last_refresh_at = time.time()
         self.token_expired = False
+        self._credits_401_streak = 0
+        if isinstance(self.credits, dict) and self.credits.get("need_relogin"):
+            self.credits.pop("need_relogin", None)
         with self._throttle_lock:
             self.last_error = ""
             self.cooldown_until = 0
@@ -3350,15 +3367,24 @@ class Account(object):
                         s_res = http_json(summary_url, data=b"{}", method="POST", headers=headers,
                                           timeout=15, proxy=self.proxy)
                     except Exception:
-                        self.token_expired = True
-                        self._set_last_error("登录已过期，请重新登录")
-                        return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": True}
+                        self._credits_401_streak += 1
+                        if self._credits_401_streak >= 2 or self.token_expired:
+                            self.token_expired = True
+                            if isinstance(self.credits, dict):
+                                self.credits["need_relogin"] = True
+                            self._set_last_error("登录已过期，请重新登录")
+                        return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
                 else:
-                    self.token_expired = True
-                    self._set_last_error("登录已过期，请重新登录")
-                    return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": True}
+                    self._credits_401_streak += 1
+                    if self._credits_401_streak >= 2 or self.token_expired:
+                        self.token_expired = True
+                        if isinstance(self.credits, dict):
+                            self.credits["need_relogin"] = True
+                        self._set_last_error("登录已过期，请重新登录")
+                    return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
             else:
                 raise
+        self._credits_401_streak = 0
         if s_res.get("code") != 0:
             return {"ok": False, "error": s_res.get("msg") or f"code {s_res.get('code')}"}
         s_data = s_res.get("data") or {}
@@ -3518,14 +3544,23 @@ class Account(object):
                         res = http_json(url, data=json.dumps(body).encode(), method="POST", headers=headers,
                                         timeout=30, proxy=self.proxy)
                     except Exception:
-                        self.token_expired = True
-                        self._set_last_error("登录已过期，请重新登录")
-                        return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": True}
+                        self._credits_401_streak += 1
+                        if self._credits_401_streak >= 2 or self.token_expired:
+                            self.token_expired = True
+                            if isinstance(self.credits, dict):
+                                self.credits["need_relogin"] = True
+                            self._set_last_error("登录已过期，请重新登录")
+                        return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
                 else:
-                    self.token_expired = True
-                    self._set_last_error("登录已过期，请重新登录")
-                    return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": True}
+                    self._credits_401_streak += 1
+                    if self._credits_401_streak >= 2 or self.token_expired:
+                        self.token_expired = True
+                        if isinstance(self.credits, dict):
+                            self.credits["need_relogin"] = True
+                        self._set_last_error("登录已过期，请重新登录")
+                    return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
             return {"ok": False, "error": err_str}
+        self._credits_401_streak = 0
         data = res.get("data", {}).get("Response", {}).get("Data", {})
         accounts = data.get("Accounts") or []
         packages = []
@@ -5567,17 +5602,19 @@ class AccountPool(object):
         return pick["id"], pick["url"]
 
     def start_login(self, realm="intl", platform="CLI", proxy_slot=None,
-                    taken_slots=()):
+                    taken_slots=(), expected_uid=""):
         auto_slot = str(proxy_slot or "").strip() == LOGIN_SLOT_AUTO
         slot_id, proxy_url = self._login_proxy(proxy_slot, taken_slots)
         try:
-            return self._start_login(realm, platform, slot_id, proxy_url, auto_slot)
+            return self._start_login(realm, platform, slot_id, proxy_url, auto_slot,
+                                     expected_uid=expected_uid)
         finally:
             if auto_slot and slot_id:  # explicit picks never reserved anything
                 with self._lock:
                     self._login_slot_reserved.discard(slot_id)
 
-    def _start_login(self, realm, platform, slot_id, proxy_url, auto_slot):
+    def _start_login(self, realm, platform, slot_id, proxy_url, auto_slot,
+                     expected_uid=""):
         cfg = get_realm_config(realm)
         url = "%s%s?platform=%s" % (cfg["chat_upstream"], AUTH_STATE_PATH, urllib.parse.quote(str(platform)))
         headers = {
@@ -5598,7 +5635,8 @@ class AccountPool(object):
         with self._lock:
             self.logins[state] = {"created": time.time(), "platform": platform,
                                   "realm": realm, "proxy_slot": slot_id,
-                                  "proxy": proxy_url, "auto_slot": auto_slot}
+                                  "proxy": proxy_url, "auto_slot": auto_slot,
+                                  "expected_uid": str(expected_uid or "").strip()}
         return {"state": state, "authUrl": auth_url, "realm": realm,
                 "platform": platform, "proxySlot": slot_id, "proxy": proxy_url}
 
@@ -5638,6 +5676,15 @@ class AccountPool(object):
         if not token:
             return {"status": "pending", "message": "waiting for token"}
         uid = jwt_uid(token)
+        expected_uid = str(info.get("expected_uid") or "").strip()
+        if expected_uid and uid != expected_uid:
+            with self._lock:
+                self.logins.pop(state, None)
+            return {
+                "status": "error",
+                "message": "scanned wrong account: expected %s, got %s" % (
+                    expected_uid[:8], str(uid or "")[:8]),
+            }
         slot_id = info.get("proxy_slot") or ""
         if info.get("auto_slot"):
             # Re-login of a bound account keeps its exit; the auto pick only

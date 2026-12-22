@@ -16985,11 +16985,12 @@ def is_transient(exc):
     return any(m in t for m in markers)
 
 
-# Upstream bodies that say the model/service is unavailable, not the
-# credential. 11134 = model provider temporarily unavailable, 11102 =
-# service info not found, 11150 = reasoning effort unsupported, 11158 =
-# model not available, 11129 = invalid function parameters.
-MODEL_SCOPED_ERROR_CODES = frozenset((11102, 11129, 11134, 11150, 11158))
+# Upstream bodies that say the model/service or request shape is rejected, not the
+# credential. 11101 = invalid/unsupported request content part (#530),
+# 11134 = model provider temporarily unavailable, 11102 = service info not found,
+# 11150 = reasoning effort unsupported, 11158 = model not available,
+# 11129 = invalid function parameters.
+MODEL_SCOPED_ERROR_CODES = frozenset((11101, 11102, 11129, 11134, 11150, 11158))
 
 
 def upstream_error_code(detail):
@@ -17535,6 +17536,17 @@ def rate_limit_is_soft_shape(detail):
 # 也是用户口径里「达到限额」的唯一标志：别的 429（14003、裸频率限制文本、
 # 账号级软限）即使碰巧带了个时钟，也不是额度用满的证据。
 CAP_LIMIT_CODE = 6004
+QUEUE_WAITING_CODE = 6020
+
+
+def rate_limit_is_queue_waiting(detail):
+    """True for upstream global queue wait (429 + 6020 / queue.waiting, #416)."""
+    try:
+        if int(rate_limit_code(detail)) == QUEUE_WAITING_CODE:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return "queue.waiting" in (detail or "").lower()
 
 
 def rate_limit_is_cap(detail):
@@ -18323,6 +18335,12 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     detail = read_http_error(exc, 600).decode("utf-8", "replace")
                 except Exception:
                     detail = ""
+                if rate_limit_is_queue_waiting(detail):
+                    log("upstream 429 (6020 queue.waiting, global queue); not cooling or rotating")
+                    last_error = exc
+                    last_429 = exc
+                    last_429_detail = detail
+                    break
                 reset_at = parse_rate_limit_reset(detail)
                 if rate_limit_is_account_level(detail, reset_at):
                     wait = account.note_soft_rate("HTTP 429 (account soft rate)")
@@ -19185,6 +19203,76 @@ def iter_sse_lines(source, block_size=SSE_READ_BLOCK, before_read=None):
         yield buf
 
 SSE_HEARTBEAT_SECONDS = 15.0
+STREAM_DATA_IDLE_DEFAULT = 120.0
+
+
+def stream_data_idle_timeout():
+    """Max silence (seconds) without a real SSE data: event (WB_STREAM_IDLE_TIMEOUT; 0 disables)."""
+    raw = os.environ.get("WB_STREAM_IDLE_TIMEOUT")
+    if raw is None or not str(raw).strip():
+        return STREAM_DATA_IDLE_DEFAULT
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return STREAM_DATA_IDLE_DEFAULT
+    if val < 0:
+        return STREAM_DATA_IDLE_DEFAULT
+    return val
+
+
+class StreamToolCallNormalizer:
+    """Keep streaming tool_calls ids/names intact when later deltas send blanks (#547)."""
+
+    def __init__(self):
+        self._seen = {}
+
+    def normalize_chunk(self, chunk):
+        if not isinstance(chunk, dict):
+            return chunk
+        for ch_idx, choice in enumerate(chunk.get("choices") or []):
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            tcs = delta.get("tool_calls")
+            if not isinstance(tcs, list):
+                continue
+            for pos, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                tc_idx = tc.get("index")
+                if tc_idx is None:
+                    tc_idx = pos
+                key = (ch_idx, tc_idx)
+                fn = tc.get("function")
+                raw_id = tc.get("id")
+                clean_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                if key not in self._seen:
+                    if not clean_id:
+                        clean_id = _new_id("call_wb_")
+                    tc["id"] = clean_id
+                    if not str(tc.get("type") or "").strip():
+                        tc["type"] = "function"
+                    fn_name = ""
+                    if isinstance(fn, dict):
+                        raw_name = fn.get("name")
+                        fn_name = raw_name.strip() if isinstance(raw_name, str) else ""
+                    self._seen[key] = {"id": clean_id, "name": fn_name}
+                else:
+                    state = self._seen[key]
+                    if "id" in tc and not clean_id:
+                        tc.pop("id", None)
+                    elif clean_id:
+                        state["id"] = clean_id
+                    if isinstance(fn, dict) and "name" in fn:
+                        raw_name = fn.get("name")
+                        clean_name = raw_name.strip() if isinstance(raw_name, str) else ""
+                        if not clean_name and state["name"]:
+                            fn.pop("name", None)
+                        elif clean_name and not state["name"]:
+                            state["name"] = clean_name
+        return chunk
 
 
 class SSEHeartbeat:
@@ -19192,12 +19280,15 @@ class SSEHeartbeat:
 
     A keepalive checked only before a blocking read cannot run during the very
     silence it is meant to cover. This daemon thread owns the same lock as the
-    request's writes, so comments can never split a JSON/SSE frame.
+    request's writes, so comments can never split a JSON/SSE frame. When a
+    keepalive write fails (client hung up), `on_disconnect` runs outside the
+    lock to close the upstream socket and free the concurrency slot promptly.
     """
 
-    def __init__(self, write, interval=SSE_HEARTBEAT_SECONDS):
+    def __init__(self, write, interval=SSE_HEARTBEAT_SECONDS, on_disconnect=None):
         self._write = write
         self._interval = max(0.05, float(interval))
+        self._on_disconnect = on_disconnect
         self._lock = threading.RLock()
         self._last_write_at = time.monotonic()
         self._stop = threading.Event()
@@ -19218,6 +19309,7 @@ class SSEHeartbeat:
     def _run(self):
         tick = min(0.1, self._interval / 4.0)
         while not self._stop.wait(tick):
+            cb = None
             with self._lock:
                 if self._closed:
                     return
@@ -19229,7 +19321,13 @@ class SSEHeartbeat:
                     self._last_write_at = time.monotonic()
                 except Exception:
                     self._closed = True
-                    return
+                    cb = self._on_disconnect
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+                return
 
     def close(self):
         with self._lock:
@@ -19290,12 +19388,12 @@ def aggregate_stream(raw_iter, model, resp_id):
                 if idx is None:
                     idx = len(tool_calls_map)
                 fn = tc.get("function") or {}
-                call_id = tc.get("id")
+                call_id = str(tc.get("id") or "").strip()
                 fn_name = fn.get("name") or ""
                 fn_args = fn.get("arguments") or ""
                 if idx not in tool_calls_map:
                     tool_calls_map[idx] = {
-                        "id": call_id or _new_id("call_"),
+                        "id": call_id or _new_id("call_wb_"),
                         "type": tc.get("type") or "function",
                         "function": {
                             "name": fn_name,
@@ -19306,7 +19404,9 @@ def aggregate_stream(raw_iter, model, resp_id):
                     entry = tool_calls_map[idx]
                     if call_id:
                         entry["id"] = call_id
-                    if fn_name:
+                    if fn_name and not entry["function"]["name"]:
+                        entry["function"]["name"] = fn_name
+                    elif fn_name:
                         entry["function"]["name"] = (entry["function"]["name"] or "") + fn_name
                     if fn_args:
                         entry["function"]["arguments"] = (entry["function"]["arguments"] or "") + fn_args
@@ -20688,6 +20788,8 @@ def anthropic_tools_to_chat(tools):
         fn = {"name": name}
         if item.get("description") is not None:
             fn["description"] = item.get("description")
+        if item.get("strict") is not None:
+            fn["strict"] = item.get("strict")
         fn["parameters"] = schema
         out.append({"type": "function", "function": fn})
     return out, skipped
@@ -20797,7 +20899,7 @@ def messages_to_chat(payload):
     if not messages_in:
         raise ValueError("messages must not be empty")
     chat = {"model": model, "messages": []}
-    for key in ("temperature", "top_p"):
+    for key in ("temperature", "top_p", "top_k"):
         if payload.get(key) is not None:
             chat[key] = payload[key]
     if payload.get("max_tokens") is not None:
@@ -21269,11 +21371,12 @@ def chat_to_response(chat_obj, model, custom_names=None, request_meta=None, name
                          "annotations": build_citations(text, sources)}] if text else [],
         })
     finish = choice.get("finish_reason") or "stop"
+    is_incomplete = finish in ("length", "content_filter")
     obj = {
         "id": _new_id("resp_"),
         "object": "response",
         "created_at": int(time.time()),
-        "status": "completed" if finish != "length" else "incomplete",
+        "status": "incomplete" if is_incomplete else "completed",
         "model": model,
         "output": output,
         "output_text": text,
@@ -21291,6 +21394,8 @@ def chat_to_response(chat_obj, model, custom_names=None, request_meta=None, name
         obj["usage"] = u
     if finish == "length":
         obj["incomplete_details"] = {"reason": "max_output_tokens"}
+    elif finish == "content_filter":
+        obj["incomplete_details"] = {"reason": "content_filter"}
     return obj
 
 
@@ -21595,8 +21700,8 @@ def stream_responses_events(upstream, model, holder):
             and bool("".join(reason_parts).strip())
             and not tool_calls_map and not dsml_tool_calls
             and not _internal_calls
-            and finish != "length" and not dropped_truncated)
-        status = ("completed" if (finish != "length" and not dropped_truncated)
+            and finish not in ("length", "content_filter") and not dropped_truncated)
+        status = ("completed" if (finish not in ("length", "content_filter") and not dropped_truncated)
                   else "incomplete")
         if empty_reasoning_only:
             status = "failed"
@@ -21604,6 +21709,8 @@ def stream_responses_events(upstream, model, holder):
         final = resp_obj(status)
         if finish == "length":
             final["incomplete_details"] = {"reason": "max_output_tokens"}
+        elif finish == "content_filter":
+            final["incomplete_details"] = {"reason": "content_filter"}
         if empty_reasoning_only:
             final["error"] = {
                 "code": "empty_reasoning_only",
@@ -21618,8 +21725,15 @@ def stream_responses_events(upstream, model, holder):
     if not holder.get("suppress_lifecycle"):
         yield ev("response.created", {"response": resp_obj("in_progress")})
         yield ev("response.in_progress", {"response": resp_obj("in_progress")})
+    data_idle_cap = stream_data_idle_timeout()
+    last_data_at = time.monotonic()
     for raw in upstream:
         data = strip_data_prefix(raw.decode("utf-8", "replace"))
+        if not data:
+            if data_idle_cap > 0 and (time.monotonic() - last_data_at) > data_idle_cap:
+                raise TimeoutError("stream idle timeout: no data event for %.0fs" % data_idle_cap)
+            continue
+        last_data_at = time.monotonic()
         if data == "[DONE]":
             saw_done = True
             if os.environ.get("WB_STOP_AT_SSE_DONE", "").strip().lower() in ("1", "true", "yes", "on"):
@@ -21659,7 +21773,7 @@ def stream_responses_events(upstream, model, holder):
                 fn = tc.get("function") or {}
                 fn_name = fn.get("name") or ""
                 fn_args = fn.get("arguments") or ""
-                call_id = tc.get("id") or ""
+                call_id = str(tc.get("id") or "").strip()
                 # web_search / web_fetch 由反代执行，不转发给客户端
                 if idx in _internal_calls or (
                         _own_web_tools and fn_name
@@ -21673,7 +21787,7 @@ def stream_responses_events(upstream, model, holder):
                 if idx not in tool_calls_map:
                     out_idx = len(outputs)
                     outputs.append(None)
-                    c_id = call_id or _new_id("call_")
+                    c_id = call_id or _new_id("call_wb_")
                     is_custom = bool(fn_name) and fn_name in custom_names
                     entry = {
                         "output_index": out_idx,
@@ -26759,9 +26873,11 @@ class Handler(BaseHTTPRequestHandler):
                          if a.proxy_slot}
             except Exception as exc:
                 log("login auto proxy slot: CodeArts bindings unavailable (%s)" % exc)
+        expected_uid = str(payload.get("expected_uid") or payload.get("uid") or "").strip()
         try:
             started = POOL.start_login(realm=target_realm, platform=platform,
-                                       proxy_slot=slot_id, taken_slots=taken)
+                                       proxy_slot=slot_id, taken_slots=taken,
+                                       expected_uid=expected_uid)
         except wb_accounts.LoginProxySlotError as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except wb_accounts.TLSVerifyError as exc:
@@ -27525,7 +27641,8 @@ class Handler(BaseHTTPRequestHandler):
                   "realm": realm}
         first_ms = None
         heartbeat = SSEHeartbeat(
-            lambda data: (self.wfile.write(data), self.wfile.flush()))
+            lambda data: (self.wfile.write(data), self.wfile.flush()),
+            on_disconnect=lambda: upstream.close())
         try:
             with heartbeat:
                 # 一轮跑完如果模型要的是 web_search / web_fetch，就由反代
@@ -27560,6 +27677,10 @@ class Handler(BaseHTTPRequestHandler):
                 if total_usage:
                     holder["usage"] = total_usage
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            try:
+                upstream.close()
+            except Exception:
+                pass
             wall = int((time.time() - t_start) * 1000)
             record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                          ttft_ms=first_ms,
@@ -27824,7 +27945,8 @@ class Handler(BaseHTTPRequestHandler):
         holder = {"usage": None}
         first_ms = None
         heartbeat = SSEHeartbeat(
-            lambda data: (self.wfile.write(data), self.wfile.flush()))
+            lambda data: (self.wfile.write(data), self.wfile.flush()),
+            on_disconnect=lambda: upstream.close())
         try:
             with heartbeat:
                 for frame in stream_messages_events(upstream, model, holder):
@@ -27832,6 +27954,10 @@ class Handler(BaseHTTPRequestHandler):
                         first_ms = int((time.time() - t_start) * 1000)
                     heartbeat.write(frame)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            try:
+                upstream.close()
+            except Exception:
+                pass
             wall = int((time.time() - t_start) * 1000)
             record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                          ttft_ms=first_ms,
@@ -28438,8 +28564,12 @@ class Handler(BaseHTTPRequestHandler):
             # 攒到「下一个可能阻塞的读之前」再写，不改变任何延迟：块边界就是
             # socket 里当前已经有的全部字节（见 iter_sse_lines 的 before_read）。
             out_buf = []
+            tc_normalizer = StreamToolCallNormalizer()
+            data_idle_cap = stream_data_idle_timeout()
+            last_data_at = time.monotonic()
             heartbeat = SSEHeartbeat(
-                lambda data: (self.wfile.write(data), self.wfile.flush()))
+                lambda data: (self.wfile.write(data), self.wfile.flush()),
+                on_disconnect=lambda: upstream.close())
             # Egress accounting is settled when the read finishes, not when the
             # headers arrive: a stream that dies mid-body must leave a streak
             # behind (issue #522). retried means this request already had a
@@ -28486,13 +28616,17 @@ class Handler(BaseHTTPRequestHandler):
                                 break
                             continue
                         if not data or data.startswith(":"):
+                            if data_idle_cap > 0 and (time.monotonic() - last_data_at) > data_idle_cap:
+                                raise TimeoutError("stream idle timeout: no data event for %.0fs" % data_idle_cap)
                             continue
+                        last_data_at = time.monotonic()
                         maybe = None
                         try:
                             maybe = json.loads(data)
                         except Exception:
                             maybe = None
                         if isinstance(maybe, dict):
+                            tc_normalizer.normalize_chunk(maybe)
                             u = maybe.get("usage")
                             if u:
                                 if last_usage is None or (u.get("total_tokens") or 0) >= (last_usage.get("total_tokens") or 0):
@@ -28559,7 +28693,11 @@ class Handler(BaseHTTPRequestHandler):
                         heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
                     heartbeat.write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                # Client hung up; still account for what upstream produced.
+                # Client hung up; abort upstream immediately and account for produced usage.
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
                 wall = int((time.time() - t_start) * 1000)
                 record_upstream_usage(upstream, model, last_usage, stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
