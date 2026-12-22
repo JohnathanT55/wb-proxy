@@ -1,10 +1,13 @@
 FROM python:3.11.18-alpine
 
+ARG WB_VERSION=2.1.3-local
+
 ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     PORT=8788 \
     API_KEY= \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    WB_VERSION=${WB_VERSION}
 
 WORKDIR /app
 
@@ -15,7 +18,7 @@ RUN apk add --no-cache tzdata ca-certificates && \
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm -f /tmp/requirements.txt
 
-COPY app/wb_*.py app/dashboard.html ./
+COPY app/wb_*.py app/native_modalities.json app/dashboard.html ./
 COPY --chmod=755 app/bin/wb-tls-bridge /app/bin/wb-tls-bridge
 COPY app/licenses/wb-tls-bridge/ /app/licenses/wb-tls-bridge/
 

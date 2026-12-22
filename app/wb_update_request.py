@@ -26,7 +26,7 @@ BACKUPS_FILE = os.path.join(REQUEST_DIR, "backups.json")
 PATH_UNIT_FILE = "/etc/systemd/system/workbuddy2api-hub-updater.path"
 ENABLED_UNIT_LINK = ("/etc/systemd/system/multi-user.target.wants/"
                      "workbuddy2api-hub-updater.path")
-TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-local(?:\.[0-9A-Za-z._-]+)?)?$")
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 ACTIVE_STATES = frozenset((
     "queued", "downloading", "verifying", "backing_up", "stopping",

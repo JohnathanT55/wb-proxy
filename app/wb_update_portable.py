@@ -22,7 +22,7 @@ import time
 import urllib.request
 import zipfile
 
-REPO_DEFAULT = "example/wb-proxy"
+REPO_DEFAULT = ""
 UPDATES_DIR = "updates"
 STATUS_NAME = "status.json"
 MANIFEST_NAME = "release-manifest.json"
@@ -33,7 +33,7 @@ BACKUP_PREFIX = "backup-"
 #: exists so a rollback that ends in a gateway that will not start can be undone
 #: without re-downloading anything.
 SAFETY_DIR = ".rollback-safety"
-TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-local(?:\.[0-9A-Za-z._-]+)?)?$")
 ACTIVE_STATES = frozenset((
     "queued", "downloading", "verifying", "backing_up", "stopping",
     "applying", "restoring", "restarting", "checking", "rolling_back",
@@ -224,6 +224,8 @@ def validate_stage(stage, version, root_name):
     with open(proxy, encoding="utf-8") as fh:
         text = fh.read()
     match = re.search(r'server_version\s*=\s*"wb-proxy/([^"]+)"', text)
+    if not match:
+        match = re.search(r'BASE_VERSION\s*=\s*"([^"]+)"', text)
     if not match or match.group(1) != version:
         raise UpdateError("更新包里的 wb_proxy.py 版本不一致")
     if not os.path.isfile(os.path.join(stage, root_name, HELPER_NAME)):
@@ -390,6 +392,8 @@ def _served_version(path):
     except OSError:
         return ""
     match = re.search(r'server_version\s*=\s*"wb-proxy/([^"]+)"', text)
+    if not match:
+        match = re.search(r'BASE_VERSION\s*=\s*"([^"]+)"', text)
     return match.group(1) if match else ""
 
 
@@ -441,7 +445,7 @@ def backup_complete(backup, dir_version=None):
                 return False, "备份缺少文件 %s" % rel
         except OSError:
             return False, "备份缺少文件 %s" % rel
-    if not re.fullmatch(r"\d+\.\d+\.\d+", backup_version(backup)):
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-local(?:\.[0-9A-Za-z._-]+)?)?", backup_version(backup)):
         return False, "备份里的 wb_proxy.py 没有可识别的版本"
     # A profile-filtered backup manages fewer files than the manifest lists,
     # so the recorded set wins when the backup has one (#573).
@@ -713,6 +717,9 @@ def request_install(tag, current_version, port=8788, lan=False, repo=None):
     state = status()
     if state.get("state") in ACTIVE_STATES:
         raise UpdateError("已有更新任务正在运行")
+    resolved_repo = str(repo or os.environ.get("WB_UPDATE_REPO") or REPO_DEFAULT).strip()
+    if not resolved_repo:
+        raise UpdateError("未配置更新仓库")
     version = "%d.%d.%d" % target
     _write_status("queued", version, "更新任务已排队")
     helper = os.path.join(app_root(), HELPER_NAME)
@@ -720,7 +727,7 @@ def request_install(tag, current_version, port=8788, lan=False, repo=None):
            "--root", app_root(), "--package-root", package_root(),
            "--tag", tag, "--version", version,
            "--port", str(int(port)), "--lan", "1" if lan else "0",
-           "--pid", str(os.getpid()), "--repo", repo or REPO_DEFAULT,
+           "--pid", str(os.getpid()), "--repo", resolved_repo,
            "--keep-backups", str(int(keep_backups_setting(app_root())))]
     _spawn_helper(cmd, version, "无法启动更新助手")
     return {"state": "queued", "version": version, "message": "更新任务已排队"}
@@ -782,7 +789,10 @@ def run_update(root, package, tag, version, port, lan, pid, repo,
             os.remove(probe)
         except OSError as exc:
             raise UpdateError("应用目录不可写: %s" % exc)
-        zip_url, sha_url, zip_name = asset_urls(repo or REPO_DEFAULT, tag, version)
+        resolved_repo = str(repo or os.environ.get("WB_UPDATE_REPO") or REPO_DEFAULT).strip()
+        if not resolved_repo:
+            raise UpdateError("未配置更新仓库")
+        zip_url, sha_url, zip_name = asset_urls(resolved_repo, tag, version)
         zip_path = os.path.join(updates, zip_name)
         sha_path = os.path.join(updates, "SHA256SUMS")
         download(zip_url, zip_path)

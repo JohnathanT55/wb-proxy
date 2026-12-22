@@ -147,26 +147,51 @@
 | L2-3 | **账号级「只转发、不跑成长任务」开关** | `skip_tasks` 与 `tasksEnabled` 双向兼容（`wb_accounts.py`、`wb_scheduler.py`、`wb_proxy.py`、`dashboard.html`），关闭任务时不影响 API 转发与 Token 保活 | ✅ **已完成** |
 | L2-4 | **按需开启的「轨迹抓包回放（Tap）」** | `wb_tap.py`（默认关闭零开销、落盘前脱敏、WAL/DELETE 自动降级、Client vs Gateway 双视角、SSE 重建、结构化 Diff、单文件静态 HTML 导出）、`wb_proxy.py`（`/tap/*` + `DELETE /tap/sessions/<id>`）、`dashboard.html`（`轨迹` 主页签） | ✅ **已完成** |
 
-### B. Phase 4 候选项（待确认是否追加，L2-5 ~ L2-9）
+### B. Phase 4 已确认规划（按 2026-12-22 用户审定拆分）
 
-| 编号 | 新特性 | 参考模块 / 说明 | 适用场景 |
+> **架构前提**：下游由 **CPA** 统一接管 `hub` 的转发流量，`hub` 仅作内网代理源，**不需要公网安全防护套件**；`/v1/models` 保持**裸模型名不加 `cn:`/`global:` 前缀**；API Key 保持随机生成，不开放自定义 `sk-`。
+
+#### Phase 4A —— 切流前置兼容 + `hub` 自维护清理体检（优先）
+
+| 编号 | 项目 | 代码位置 / 内容说明 | 备注 |
 | --- | --- | --- | --- |
-| L2-5 | **上游网页改版监控（Watchdog）** | `watchdog.py`：结构指纹 + diff + LLM/规则判读 + 只读查补偿 + SMTP/QQ（AstrBot）告警 | 腾讯改版或上线新活动入口时主动提醒（含 SSRF/重定向内网防护） |
-| L2-6 | **内置聊天测试台（Playground）** | `routers/playground.py` | 不需建 Key 即可在后台网页直接测试模型、流式与思考输出 |
-| L2-7 | **上游原生搜索透传 `/v1/tools/search` + 安全增强** | `#430`、数据面 CORS 白名单热配（`#445`）、全局入站 IP CIDR 白/黑名单、登录全局跨 IP 限速 | 有外网暴露或想省本地爬虫搜索维护时价值高 |
-| L2-8 | **账号风险持久化预警中心 + 弱提示优化** | `accountrisk.py`、7 天未活动弱提示（`#523`）、当日到期多包合并显示（`#434`）、单号刷新积分、TTFB vs TTFT 首帧/首字分离 | 提升日常巡检可读性与问题定位效率 |
-| L2-9 | **管理面作用域化 API Token + 自定义 `sk-` 密钥 + 兜底模型映射** | `tokensvc.py`、`#447`、`GET /api/keys/{id}/usage`（`#531`）、`modelmap.py` 兜底模型、`native_modalities.json` 模态表 | 方便脚本自动化对接与多客户端迁移 |
+| P4-A1 | **入站协议小兼容补齐** | 兼容 `/v2/chat/completions` 入站别名；`max_tokens` 自动钳制（`clamp_max_tokens`）；`/v1/chat/completions` 多模态图片格式归一化（`normalize_chat_images`）；可选开关「思考内容兜底为正文」（模型只吐 `reasoning_content` 且正文为空时按需回填） | 低复杂度、直接减少客户端 400 与空正文 |
+| P4-A2 | **分域并发槽位控制（预留给 Global 设限）** | 在 `account_max_concurrent` 基础上支持 CN / Intl 独立并发上限与可配置等待时间（默认不收紧现有高并发，后续按需单独给 `global` 设限） | 避免 `panel` 侧固定 2/3 槽位过窄的问题 |
+| P4-B1 | **`wb_media_client.py` 冷启动 UA 修复 + 媒体只读体检** | 修复 `wb_media_client.py:146-150` 冷启动读 `/v3/config` 使用单段 UA 的 `12403` 门禁隐患（强制走三段 CLI UA 或复用主路由配置缓存）；只读调用 `/v1/media/models` 核实当前生图/生视频目录并补充调用说明 | 零积分核验，不盲测高耗生视频 |
+| P4-B2 | **`wb_tasks.py` 冻结 UA 与旧常量清理** | 将 `wb_tasks.py:36` 模块导入期冻结的 `DESKTOP_UA` 改为动态跟随 `wb_identity`；更新残留旧模型名（`deepseek-v4-flash`、`glm-5.2`）与旧 `extVersion` / 小程序版本号 | 确保与 5.11.3 及热配版本一致 |
+| P4-B3 | **自维护版本号与个人 GitHub 更新源改造** | 清理 `wb_updates.py:35` 已删库 `example/wb-proxy` 硬编码与 `wb_proxy.py:22332` 固定 `2.1.3` 版本号；改为构建注入版本（如 `2.1.3-local.<sha>`），预留对接用户自有 GitHub 仓库的更新配置 | 方便后续推到个人仓库后走自有更新流 |
+| P4-B4 | **国际版模型发现 `404` 日志噪音清理** | `wb_proxy.py:14026` `fetch_endpoint_models()` 针对国际版已下线的 `/v2/enterprises/personal/models` 跳过或降级日志 | 减少无意义错误刷屏 |
+
+#### Phase 4B —— 轻量模型/大请求边界增强（源自 `panel`，控制复杂度）
+
+| 编号 | 项目 | 参考 / 内容说明 | 备注 |
+| --- | --- | --- | --- |
+| P4-D1 | **权威模态过滤表 + 兜底模型映射** | 用 `native_modalities.json` 替代 `wb_proxy.py:13122` 仅硬编码 2 个 ID 的 `NON_CHAT_IDS`，防生图/视频等非文本模型混入 `/v1/models` 聊天列表；增加轻量 `modelmap` 兜底模型映射 | 改动小、维护直观 |
+| P4-D2 | **`11102` 模型失效低频自愈** | 后台低频复查因偶发 `11102` 被标不可用的模型，避免永久锁死（保留现有 `6004` 硬重置时间保护） | 对应 `panel` `modelrecovery.py` |
+| P4-D3 | **大请求自动 gzip 与 `11-128` 解包重试** | 非 CLI 身份下超过 64KB 的请求体可选 gzip 压缩；若上游因此触发 `11-128`，自动解压原文重试 | 对应 `panel` `#297` / `#303` |
+
+#### Phase 4C —— 自维护长期运维与观测增强（原 L2-5 / L2-8）
+
+| 编号 | 项目 | 参考 / 内容说明 | 备注 |
+| --- | --- | --- | --- |
+| P4-C1 | **L2-5 上游改版监控（Watchdog）** | 定期抓取上游页面/接口结构指纹 + diff + 规则/LLM 判读 + 只读补偿活动检测 + SMTP / QQ（AstrBot）告警（含 SSRF 内网重定向防护） | 自维护最关键的主动预警工具 |
+| P4-C2 | **L2-8 账号风险持久化预警中心 + 观测细节** | `accountrisk` 风险事件持久化、7 天未活动弱提示（`#523`）、当日到期多积分包合并展示（`#434`）、TTFB 首帧 vs TTFT 首字分离、单号一键刷新积分、账号列表拖拽排序与备注常显 | 提升日常巡检可读性与排障效率 |
 
 ### C. 仍明确暂缓执行（依用户决定）
 
 - **慢号自动识别临时降权（`speedhealth.py`）**
   - 按决策**继续暂缓执行**，避免高并发长请求场景下误判降权。
-- **客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`）**
+- **客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`、`GET /v1/usage`）**
   - 按决策**继续暂缓执行**，现有余额查询统一走 `/v1/balance-summary` 与管理面板。
+- **上游原生搜索透传（`/v1/tools/search`）**
+  - 暂不纳入 Phase 4，后续若客户端需要调用再评估。
 - *（注：原暂缓的「裸模型名跨域负载均衡 `off` / `merge` / `cn_first`」已按 Phase 3 需求解冻并落地，默认仍保持 `off` 与现有 `realm_fallback_enabled` 兼容。）*
 
-### D. 明确不建议照搬（架构冗余 / 商业多租户 / 时效活动）
+### D. 明确不实施 / 不建议照搬（架构冗余 / 与 CPA 拓扑不符 / 多租户）
 
+- **`cn:` / `global:` 模型名前缀路由**：下游 CPA 接入时带前缀反而迫使手动重命名模型；`hub` 保持裸模型名输出，分域需求通过 `cross_realm_mode`、Key 绑区或 `X-Realm`/`?realm=` 解决。
+- **内置聊天测试台（Playground，原 L2-6）**：按用户决策不实施。
+- **公网安全加固套件 & 自定义 `sk-` 密钥（原 L2-7 安全部分 & L2-9 密钥/Token 部分）**：下游由 CPA 统一转发，`hub` 不直接暴露公网，不引入入站 IP CIDR 白/黑名单、每 Key IP 数上限、数据面 CORS 面板热配、跨 IP 防爆破、强密码策略、管理面作用域 Token 与自定义 `sk-`（随机生成更安全）。
 - `wb-docker-monitor` nginx sidecar 与 stdout 日志回填（单进程 `wb-proxy` 天然无此需求）
 - PostgreSQL 异地备份 `pgsync.py` 与 Upstash Redis 分布式状态（个人单机过度设计）
 - 红包分发 `redpacket.py`（多租户推广用途）
@@ -190,14 +215,27 @@
   - [x] 流式 `tool_calls` 空 `id` 保护（`StreamToolCallNormalizer` + `aggregate_stream` + `call_wb_` / `function` 补全）、120s 无有效 `data:` 事件空闲超时（`WB_STREAM_IDLE_TIMEOUT`）+ `SSEHeartbeat` 客户端断连即中止上游
   - [x] Anthropic / Responses 细节补齐（`top_k`、`strict`、`content_filter` → `incomplete`；经核查 `response.in_progress`、孤儿 `function_call_output`、interleaved thinking 原已具备）
   - [x] 保活防 429 节流（72h 提前量 / 14 天保底 / 无到期 24h 节流 / 1s 串行间隔 / `rt=` 短指纹日志）+ 连续 2 次 401 标「需重登」+ `WB_DEVICE_HEADERS` A/B 开关 + 扫码 state TTL 900s + 重登 `expected_uid` 锁定
-  - [x] 核查保留现有 `11102` 模型级免罚与 `6004` 硬重置保护（`clear_error(keep_caps=True)` 已加单测防回归）；`11102` 定时后台复查留作后续可选增强
-- [x] **Phase 3：裸模型名跨域均衡 + 第二层新特性（L2-1 ~ L2-4）+ P2 治理**
+  - [x] 核查保留现有 `11102` 模型级免罚与 `6004` 硬重置保护（`clear_error(keep_caps=True)` 已加单测防回归）；`11102` 定时后台复查留入 Phase 4B
+- [x] **Phase 3：裸模型名跨域均衡 + 第二层新特性（L2-1 ~ L2-4）+ P2 治理**（2026-12-22 已完成并部署 `wb-proxy-local:7550840`，52/52 单测通过）
   - [x] R1 裸模型名跨域负载均衡（`cross_realm_mode`: `off` | `merge` | `cn_first`，默认 `off`，尊重 `/u/<ref>/`、Key 绑定、`?realm=`/`X-Realm` 与独占模型；`/v1/models` 合并去重）
   - [x] L2-1 活动故障补偿自动/一键领取（`compensation-status` / `claim-compensation` 无 `/v2` 前缀，手动端点 + 默认开启定时巡检自动领）
   - [x] L2-2 国际版地区完善 + Trial 加油包激活（`wb_region.py` + 登录入池钩子 + `/accounts/region/*` & `/accounts/trial/claim` 幂等码 `14051`）
   - [x] L2-3 账号级 `skip_tasks` 开关（与 `tasksEnabled` 双向兼容，关闭任务不阻塞 API 转发与 Token 保活）
   - [x] L2-4 按需开启的 Trace Tap 轨迹抓包回放（`wb_tap.py` 默认关闭零开销 + 脱敏 + 双视角 + Diff + 单文件 HTML 导出 + 面板「轨迹」页签）
   - [x] P2：`usage.jsonl` 轮转压缩清理（`wb_usage_gov.py` + `wb_usage_io.py`）、成本账本每请求平均积分纠错 + 空闲加权（`wb_cost_ledger.py`）、`socks5://` vs `socks5h://` DNS 区分、热配指纹规则（`sanitize_extra_features` / `sanitize_extra_rewrites`）
-- [ ] **Phase 4：按需评估追加项（L2-5 ~ L2-9）与剩余暂缓项**
-  - [ ] 视使用体验决定是否引入 Watchdog、Playground、`/v1/tools/search`、IP CIDR/CORS 热配、Risk 预警中心与管理面作用域 Token（L2-5 ~ L2-9）
-  - [ ] 按需评估仍暂缓的两项：慢号自动降权（`speedhealth`）与客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`）
+- [x] **Phase 4A：切流兼容补齐 + `hub` 自维护体检与版本/更新源改造**（2026-12-22 已完成，`tests/test_phase4a.py` 9/9 通过）
+  - [x] P4-A1：入站协议小兼容（`/v2/chat/completions` 别名、`wb_compat.clamp_max_tokens`、`wb_compat.normalize_chat_images`、可选 `reasoning_fallback_to_content`「思考内容兜底为正文」）
+  - [x] P4-A2：分域并发槽位控制（`ACCOUNT_MAX_CONCURRENT_MAX` 升至 50，新增 CN / Intl 独立上限 `account_max_concurrent_cn`/`intl` 与等待时长 `account_slot_wait_seconds`，默认宽松不限）
+  - [x] P4-B1：`wb_media_client.py` 冷启动 `/v3/config` 强制使用 `wb_identity.desktop_cli_ua()`、`wb_accounts.py` `purpose="media"` 按实际 `product` 判定 `X-Device-Token`，补充 [MEDIA_GUIDE.md](MEDIA_GUIDE.md)
+  - [x] P4-B2：`wb_tasks.py` 动态 `desktop_ua()`/`desktop_version()` + 保留 `MINIPROGRAM_VERSION = "2.4.0"` + 清理旧模型名/旧版本常量
+  - [x] P4-B3：清理 `app/` 中已删上游仓库硬编码、`WB_VERSION` 构建注入自维护版本号（`2.1.3-local.<sha>`）、预留 `update_repository` 自有 GitHub 仓库配置与 `wb_update_portable._served_version` 兼容
+  - [x] P4-B4：`fetch_endpoint_models()` 对国际版 `/v2/enterprises/personal/models` `404` 自动静默退场
+- [x] **Phase 4B：轻量模型与大请求边界增强（源自 `panel`）**（2026-12-22 已完成，`tests/test_phase4b.py` 5/5 通过）
+  - [x] P4-D1：`app/native_modalities.json` 权威模态表 + `app/wb_modelmap.py` 兜底模型映射（支持精确 / glob / `*` 匹配与防自环）
+  - [x] P4-D2：`app/wb_model_recovery.py` `11102` 模型失效指数退避低频复查自愈（严格保留 `6004` 硬重置时间保护）+ `/models/recovery` 端点
+  - [x] P4-D3：>64KB 非 CLI 身份自动 gzip 请求体（`large_body_gzip_enabled`）+ 命中 `11-128` 优先解包原文重试
+- [x] **Phase 4C：长期自维护运维与观测增强**（2026-12-22 已完成，`tests/test_phase4c.py` 7/7 通过；全量单测 73/73、`dashboard.html` 9/9 `node --check`、50 个 `wb_*.py` 编译全过）
+  - [x] P4-C1：L2-5 上游改版监控（`app/wb_watchdog.py`：逐跳防 SSRF 抓取 + HTML/JSON 结构指纹与 diff + 规则/可选 LLM 判读 + 只读补偿检测 + SMTP / QQ AstrBot 告警 + 密钥脱敏保留 + `/watchdog/*` 端点）
+  - [x] P4-C2：L2-8 账号风险持久化预警中心（`app/wb_account_risk.py` + `/accounts/risks*`）+ 7 天未活动弱提示（`lastUsedAt` 持久化 / `inactiveWarning`）+ 当日到期多包合并（`expiring_today` / `same_day_remain`）+ TTFB 首帧 vs TTFT 首字分离 + 单号一键刷新积分（`POST /accounts/credits/refresh`）+ 账号拖拽排序（`POST /accounts/reorder` / `sortOrder`）与备注常显
+- [ ] **持续暂缓（按需再评估）**
+  - [ ] `speedhealth` 慢号自动降权、客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`、`GET /v1/usage`）、`/v1/tools/search`
