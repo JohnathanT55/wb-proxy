@@ -9,3 +9,4 @@ README.md
 .gitignore
 app/catalog/
 tests/
+scripts/
