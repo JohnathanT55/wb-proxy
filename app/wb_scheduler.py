@@ -15,7 +15,10 @@ import random
 import wb_tasks
 import wb_quota_scan
 import wb_settings
+import wb_usage_gov
 from wb_tasks import do_cat_travel
+
+USAGE_ROTATE_CHECK_INTERVAL = 3600.0
 
 #: 网页活跃时段到期后还能补多久（分钟）。两个时段相隔 12 小时，所以 12 小时既覆盖
 #: 「巡检被占住 / 进程重启 / 漏了一次 tick」，又不会把昨天没跑的时段补到今天。
@@ -122,6 +125,7 @@ class Scheduler:
         # CodeArts 独立 30 分钟保活巡检：WorkBuddy 的 keepalive_hours 是每天
         # 22:00 一次，对华为 token 来说太稀；这里只刷新快过期的账号。
         self._last_codearts_keepalive = 0.0
+        self._last_usage_rotate = 0.0
         # 启动后第一次巡检要补跑当天还没活跃的国际版账号：进程在时段内停过
         # （或调度线程被卡住）时，旧实现只能等下一个时段，最多再等 12 小时。
         self._catchup_pending = True
@@ -160,7 +164,7 @@ class Scheduler:
             effective_tag = tag
             if not effective_tag:
                 lower = str(msg).lower()
-                if any(k in lower for k in ("签到", "打卡", "活跃", "猫猫", "连登", "夜猫", "抽奖", "兑换")):
+                if any(k in lower for k in ("签到", "打卡", "活跃", "猫猫", "连登", "夜猫", "抽奖", "兑换", "补偿")):
                     effective_tag = "tasks"
                 else:
                     effective_tag = "scheduler"
@@ -230,6 +234,8 @@ class Scheduler:
             # 模型额度定时主动查询：同样不受 enabled 影响——它是「哪些配额线
             # 已经打满」的唯一主动信息源，跟签到/保活不是一回事。
             self._run_quota_scans()
+            # 用量日志体积/年龄治理：定期检查轮转、压缩归档与过期归档清理。
+            self._maybe_rotate_usage_log()
             self._stop_event.wait(self._next_wait())
 
     def _run_window_probes(self):
@@ -409,6 +415,7 @@ class Scheduler:
 
         refreshed_count = 0
         checkin_count = 0
+        comp_count = 0
         report_count = 0
         travel_count = 0
         daily_chat_count = 0
@@ -514,6 +521,22 @@ class Scheduler:
                             self.log(f"! 账号 [{uid8}] 对话活跃上报失败: {res.get('error') or res.get('msg')}")
                         time.sleep(1.0)
 
+                    if (not acc.uses_enterprise_billing()
+                            and not getattr(acc, "is_api_key", False)
+                            and self._compensation_auto_claim_on()):
+                        try:
+                            comp_res = wb_tasks.claim_compensation(
+                                acc, check_status=True, trigger="scheduler"
+                            )
+                            if comp_res.get("status") == "claimed":
+                                comp_count += 1
+                                self.log(f"✓ 账号 [{uid8}] {comp_res.get('msg')}")
+                                time.sleep(1.0)
+                            elif not comp_res.get("ok"):
+                                self.log(f"! 账号 [{uid8}] 活动补偿检查/领取失败: {comp_res.get('msg')}")
+                        except Exception as exc:
+                            self.log(f"! 账号 [{uid8}] 活动补偿异常: {exc}")
+
                 if run_travel:
                     # 检查猫猫旅行与 Buddy 盲盒
                     tr = do_cat_travel(acc)
@@ -563,7 +586,9 @@ class Scheduler:
 
         codearts_checkin_count = self._run_codearts_checkin(run_checkin)
         codearts_keepalive_count = self._run_codearts_keepalive(run_keepalive)
-        self.log(f"巡检完成：Token保活 {refreshed_count} 个，国内签到 {checkin_count} 个，CodeArts 签到 {codearts_checkin_count} 个，CodeArts 保活 {codearts_keepalive_count} 个，活跃上报 {report_count} 个，猫猫日常 {travel_count} 个，国际活跃 {daily_chat_count} 个")
+        if not daily_chat_only:
+            self._maybe_rotate_usage_log()
+        self.log(f"巡检完成：Token保活 {refreshed_count} 个，国内签到 {checkin_count} 个，活动补偿 {comp_count} 个，CodeArts 签到 {codearts_checkin_count} 个，CodeArts 保活 {codearts_keepalive_count} 个，活跃上报 {report_count} 个，猫猫日常 {travel_count} 个，国际活跃 {daily_chat_count} 个")
 
     def _codearts_keepalive_pending(self, run_keepalive):
         """Whether any enabled CodeArts account needs a token refresh now."""
@@ -676,6 +701,66 @@ class Scheduler:
                          f"{res.get('message') or ''}")
             time.sleep(1.0)
         return checked
+
+    def _compensation_auto_claim_on(self):
+        """Read compensation auto-claim toggle (defaults to True)."""
+        directory = getattr(self.pool, "dir", "") or ""
+        if not directory:
+            return True
+        try:
+            return bool(wb_settings.compensation_auto_claim(directory))
+        except Exception:
+            return True
+
+    def _usage_dir(self):
+        try:
+            proxy = _proxy_module()
+            ud = getattr(proxy, "USAGE_DIR", "")
+            if ud:
+                return ud
+        except Exception:
+            pass
+        env = os.environ.get("WB_PROXY_USAGE_DIR")
+        if env:
+            return env
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage")
+
+    def _maybe_rotate_usage_log(self, force_check=False):
+        """Periodically check and rotate usage.jsonl using configured governance thresholds."""
+        now = time.time()
+        if not force_check and (now - self._last_usage_rotate) < USAGE_ROTATE_CHECK_INTERVAL:
+            return None
+        self._last_usage_rotate = now
+        usage_dir = self._usage_dir()
+        if not usage_dir:
+            return None
+        directory = getattr(self.pool, "dir", "") or ""
+        try:
+            max_mb = (wb_settings.usage_rotate_max_mb(directory)
+                      if directory else wb_usage_gov.DEFAULT_ROTATE_MAX_MB)
+            max_days = (wb_settings.usage_rotate_max_days(directory)
+                        if directory else wb_usage_gov.DEFAULT_ROTATE_MAX_DAYS)
+            keep_days = (wb_settings.usage_archive_keep_days(directory)
+                         if directory else wb_usage_gov.DEFAULT_ARCHIVE_KEEP_DAYS)
+            res = wb_usage_gov.rotate_usage_log(
+                usage_dir,
+                max_mb=max_mb,
+                max_days=max_days,
+                keep_days=keep_days,
+                force=False,
+            )
+        except Exception as exc:
+            self.log(f"用量日志轮转检查异常: {exc}")
+            return None
+        if isinstance(res, dict):
+            if res.get("rotated"):
+                self.log(
+                    f"用量日志已轮转归档: {res.get('archive_name') or ''} "
+                    f"({res.get('bytes') or 0} bytes, 清理旧归档 {res.get('cleaned') or 0} 个)"
+                )
+            elif res.get("cleaned"):
+                self.log(f"用量归档清理: 删除过期归档 {res.get('cleaned')} 个")
+        return res
 
     def _daily_activity_on(self):
         """Read the daily-activity master switch; anything unreadable keeps it on."""

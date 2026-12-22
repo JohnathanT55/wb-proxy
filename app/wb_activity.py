@@ -25,7 +25,8 @@ HISTORY_NAME = "activity_history.jsonl"
 
 TASK_CHECKIN = "checkin"
 TASK_DAILY_CHAT = "daily_chat"
-TASKS = (TASK_CHECKIN, TASK_DAILY_CHAT)
+TASK_COMPENSATION = "compensation"
+TASKS = (TASK_CHECKIN, TASK_DAILY_CHAT, TASK_COMPENSATION)
 
 # 触发来源只用于面板上的来源标注；认不出来的值归一成 unknown —— 记历史绝不能
 # 让签到本身失败，也不该因为一个标签写错就丢掉一次真实尝试。

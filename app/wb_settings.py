@@ -11,6 +11,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -3288,12 +3289,13 @@ _SLOT_ID_RE = re.compile(r"^slot-(\d+)$")
 
 
 def normalize_proxy_url(url):
-    """Normalize user/vendor proxy input into standard http://[user:pass@]host:port.
+    """Normalize user/vendor proxy input into standard scheme://[user:pass@]host:port.
 
     Supports:
-      - host:port:user:pass or http://host:port:user:pass (vendor format)
+      - host:port:user:pass or scheme://host:port:user:pass (vendor format)
+      - [ipv6]:port:user:pass or scheme://[ipv6]:port:user:pass
       - user:pass@host:port (adds missing http:// scheme)
-      - standard http://user:pass@host:port or http://host:port
+      - standard http://, socks5://, socks5h:// URLs (IPv4, IPv6, hostname)
     """
     raw = str(url or "").strip()
     if not raw:
@@ -3303,8 +3305,18 @@ def normalize_proxy_url(url):
         s, _, rest = raw.partition("://")
         scheme = s.strip().lower() or "http"
         raw = rest.strip()
+    if raw.startswith("[") and "]:" in raw:
+        host_part, _, rest = raw.partition("]")
+        tail = rest.lstrip(":")
+        tail_parts = tail.split(":")
+        if len(tail_parts) == 3 and tail_parts[0].isdigit():
+            port, user, password = tail_parts[0], tail_parts[1], tail_parts[2]
+            return "%s://%s:%s@%s]:%s" % (scheme, user, password, host_part, port)
+        return "%s://%s" % (scheme, raw)
     parts = raw.split(":")
-    if len(parts) == 4 and parts[1].isdigit():
+    if (len(parts) == 4 and parts[1].isdigit()
+            and "@" not in parts[0] and "/" not in parts[0]
+            and "/" not in parts[1]):
         host, port, user, password = parts[0], parts[1], parts[2], parts[3]
         return "%s://%s:%s@%s:%s" % (scheme, user, password, host, port)
     return "%s://%s" % (scheme, raw)
@@ -3525,3 +3537,413 @@ class PanelSessions(object):
     def revoke_all(self):
         with self._lock:
             self._tokens.clear()
+
+
+# ------------------------------------------------ Phase 3 settings schemas
+
+CROSS_REALM_MODE_KEY = "cross_realm_mode"
+CROSS_REALM_MODES = ("off", "merge", "cn_first")
+DEFAULT_CROSS_REALM_MODE = "off"
+
+
+def cross_realm_mode(accounts_dir):
+    """Bare-model-name cross-realm load balancing mode: off, merge, or cn_first."""
+    raw = load(accounts_dir).get(CROSS_REALM_MODE_KEY)
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in CROSS_REALM_MODES:
+            return val
+    env_val = os.environ.get("WB_CROSS_REALM", "").strip().lower()
+    if env_val in CROSS_REALM_MODES:
+        return env_val
+    return DEFAULT_CROSS_REALM_MODE
+
+
+def set_cross_realm_mode(accounts_dir, mode):
+    """Persist the cross-realm load balancing mode (off | merge | cn_first)."""
+    if not isinstance(mode, str):
+        raise ValueError("cross_realm_mode must be off, merge or cn_first")
+    val = mode.strip().lower()
+    if val not in CROSS_REALM_MODES:
+        raise ValueError("cross_realm_mode must be off, merge or cn_first")
+    with _lock:
+        data = load(accounts_dir)
+        data[CROSS_REALM_MODE_KEY] = val
+        save(accounts_dir, data)
+    return val
+
+
+COMPENSATION_AUTO_CLAIM_KEY = "compensation_auto_claim"
+
+
+def compensation_auto_claim(accounts_dir):
+    """Whether the scheduler automatically checks and claims CN compensation (default True)."""
+    value = load(accounts_dir).get(COMPENSATION_AUTO_CLAIM_KEY)
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    return True
+
+
+def set_compensation_auto_claim(accounts_dir, enabled):
+    """Persist the compensation auto-claim toggle. Returns the stored boolean."""
+    if not isinstance(enabled, bool):
+        raise ValueError("compensation_auto_claim must be true or false")
+    with _lock:
+        data = load(accounts_dir)
+        data[COMPENSATION_AUTO_CLAIM_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+TAP_CONFIG_KEY = "tap_config"
+TAP_DEFAULTS = {
+    "enabled": False,
+    "max_body": 524288,
+    "retention_days": 7,
+    "max_sessions": 300,
+}
+TAP_BOUNDS = {
+    "max_body": (4096, 8388608),
+    "retention_days": (1, 90),
+    "max_sessions": (10, 5000),
+}
+
+
+def _tap_env_default():
+    raw = os.environ.get("WB_TAP_ENABLED", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def tap_enabled(accounts_dir):
+    """Fast check for whether Trace Tap is enabled (uses stat-cached load)."""
+    stored = load(accounts_dir).get(TAP_CONFIG_KEY)
+    if isinstance(stored, dict) and isinstance(stored.get("enabled"), bool):
+        return stored["enabled"]
+    return _tap_env_default()
+
+
+def tap_config(accounts_dir):
+    """Return normalized Trace Tap configuration."""
+    stored = load(accounts_dir).get(TAP_CONFIG_KEY)
+    stored = stored if isinstance(stored, dict) else {}
+    enabled = (
+        stored["enabled"]
+        if isinstance(stored.get("enabled"), bool)
+        else _tap_env_default()
+    )
+    out = {"enabled": enabled}
+    for key, (lo, hi) in TAP_BOUNDS.items():
+        val = stored.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = max(lo, min(hi, val))
+        else:
+            out[key] = TAP_DEFAULTS[key]
+    return out
+
+
+def set_tap_config(accounts_dir, cfg):
+    """Validate and persist Trace Tap configuration (supports partial patches)."""
+    if not isinstance(cfg, dict):
+        raise ValueError("tap_config must be an object")
+    patch = {}
+    if "enabled" in cfg:
+        val = cfg["enabled"]
+        if not isinstance(val, bool):
+            raise ValueError("tap_config.enabled must be true or false")
+        patch["enabled"] = val
+    for key, (lo, hi) in TAP_BOUNDS.items():
+        if key in cfg:
+            val = cfg[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError("tap_config.%s must be a whole number" % key)
+            patch[key] = max(lo, min(hi, val))
+    for key in cfg:
+        if key != "enabled" and key not in TAP_BOUNDS:
+            raise ValueError("unknown tap_config setting %r" % key)
+    with _lock:
+        data = load(accounts_dir)
+        raw_stored = data.get(TAP_CONFIG_KEY)
+        stored = dict(raw_stored) if isinstance(raw_stored, dict) else {}
+        next_cfg = {}
+        if "enabled" in patch:
+            next_cfg["enabled"] = patch["enabled"]
+        elif isinstance(stored.get("enabled"), bool):
+            next_cfg["enabled"] = stored["enabled"]
+        for key, (lo, hi) in TAP_BOUNDS.items():
+            if key in patch:
+                next_cfg[key] = patch[key]
+            elif isinstance(stored.get(key), int) and not isinstance(stored.get(key), bool):
+                next_cfg[key] = max(lo, min(hi, stored[key]))
+            else:
+                next_cfg[key] = TAP_DEFAULTS[key]
+        data[TAP_CONFIG_KEY] = next_cfg
+        save(accounts_dir, data)
+    return tap_config(accounts_dir)
+
+
+USAGE_ROTATE_MAX_MB_KEY = "usage_rotate_max_mb"
+DEFAULT_USAGE_ROTATE_MAX_MB = 32
+MAX_USAGE_ROTATE_MAX_MB = 2048
+
+USAGE_ROTATE_MAX_DAYS_KEY = "usage_rotate_max_days"
+DEFAULT_USAGE_ROTATE_MAX_DAYS = 7
+MAX_USAGE_ROTATE_MAX_DAYS = 3650
+
+USAGE_ARCHIVE_KEEP_DAYS_KEY = "usage_archive_keep_days"
+DEFAULT_USAGE_ARCHIVE_KEEP_DAYS = 30
+MAX_USAGE_ARCHIVE_KEEP_DAYS = 3650
+
+
+def _read_bounded_int(accounts_dir, key, default, lo, hi):
+    val = load(accounts_dir).get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        return default
+    if val < lo or val > hi:
+        return default
+    return val
+
+
+def _write_bounded_int(accounts_dir, key, value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s must be a whole number" % key)
+    if value < lo or value > hi:
+        raise ValueError("%s must be between %d and %d" % (key, lo, hi))
+    with _lock:
+        data = load(accounts_dir)
+        data[key] = value
+        save(accounts_dir, data)
+    return value
+
+
+def usage_rotate_max_mb(accounts_dir):
+    """Max size in MiB before rotating usage.jsonl (0 disables size rotation)."""
+    return _read_bounded_int(
+        accounts_dir, USAGE_ROTATE_MAX_MB_KEY,
+        DEFAULT_USAGE_ROTATE_MAX_MB, 0, MAX_USAGE_ROTATE_MAX_MB)
+
+
+def set_usage_rotate_max_mb(accounts_dir, value):
+    return _write_bounded_int(
+        accounts_dir, USAGE_ROTATE_MAX_MB_KEY, value, 0, MAX_USAGE_ROTATE_MAX_MB)
+
+
+def usage_rotate_max_days(accounts_dir):
+    """Max age in days before rotating usage.jsonl (0 disables age rotation)."""
+    return _read_bounded_int(
+        accounts_dir, USAGE_ROTATE_MAX_DAYS_KEY,
+        DEFAULT_USAGE_ROTATE_MAX_DAYS, 0, MAX_USAGE_ROTATE_MAX_DAYS)
+
+
+def set_usage_rotate_max_days(accounts_dir, value):
+    return _write_bounded_int(
+        accounts_dir, USAGE_ROTATE_MAX_DAYS_KEY, value, 0, MAX_USAGE_ROTATE_MAX_DAYS)
+
+
+def usage_archive_keep_days(accounts_dir):
+    """Days to retain compressed usage archives (0 keeps indefinitely)."""
+    return _read_bounded_int(
+        accounts_dir, USAGE_ARCHIVE_KEEP_DAYS_KEY,
+        DEFAULT_USAGE_ARCHIVE_KEEP_DAYS, 0, MAX_USAGE_ARCHIVE_KEEP_DAYS)
+
+
+def set_usage_archive_keep_days(accounts_dir, value):
+    return _write_bounded_int(
+        accounts_dir, USAGE_ARCHIVE_KEEP_DAYS_KEY, value, 0, MAX_USAGE_ARCHIVE_KEEP_DAYS)
+
+
+COST_LEDGER_ENABLED_KEY = "cost_ledger_enabled"
+IDLE_WEIGHT_PER_HOUR_KEY = "idle_weight_per_hour"
+DEFAULT_IDLE_WEIGHT_PER_HOUR = 0.5
+MAX_IDLE_WEIGHT_PER_HOUR = 100.0
+IDLE_WEIGHT_MAX_KEY = "idle_weight_max"
+DEFAULT_IDLE_WEIGHT_MAX = 5.0
+MAX_IDLE_WEIGHT_MAX = 1000.0
+
+
+def cost_ledger_enabled(accounts_dir):
+    """Whether cost-ledger scheduling bias is enabled (default True)."""
+    value = load(accounts_dir).get(COST_LEDGER_ENABLED_KEY)
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    return True
+
+
+def set_cost_ledger_enabled(accounts_dir, enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("cost_ledger_enabled must be true or false")
+    with _lock:
+        data = load(accounts_dir)
+        data[COST_LEDGER_ENABLED_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def _read_bounded_float(accounts_dir, key, default, lo, hi):
+    val = load(accounts_dir).get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    fval = float(val)
+    if not math.isfinite(fval) or fval < lo or fval > hi:
+        return default
+    return fval
+
+
+def _write_bounded_float(accounts_dir, key, value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("%s must be a number" % key)
+    fval = float(value)
+    if not math.isfinite(fval) or fval < lo or fval > hi:
+        raise ValueError("%s must be between %s and %s" % (key, lo, hi))
+    with _lock:
+        data = load(accounts_dir)
+        data[key] = fval
+        save(accounts_dir, data)
+    return fval
+
+
+def idle_weight_per_hour(accounts_dir):
+    """Idle bonus weight accrued per hour since last use (default 0.5)."""
+    return _read_bounded_float(
+        accounts_dir, IDLE_WEIGHT_PER_HOUR_KEY,
+        DEFAULT_IDLE_WEIGHT_PER_HOUR, 0.0, MAX_IDLE_WEIGHT_PER_HOUR)
+
+
+def set_idle_weight_per_hour(accounts_dir, value):
+    return _write_bounded_float(
+        accounts_dir, IDLE_WEIGHT_PER_HOUR_KEY, value, 0.0, MAX_IDLE_WEIGHT_PER_HOUR)
+
+
+def idle_weight_max(accounts_dir):
+    """Maximum idle bonus weight per account (default 5.0)."""
+    return _read_bounded_float(
+        accounts_dir, IDLE_WEIGHT_MAX_KEY,
+        DEFAULT_IDLE_WEIGHT_MAX, 0.0, MAX_IDLE_WEIGHT_MAX)
+
+
+def set_idle_weight_max(accounts_dir, value):
+    return _write_bounded_float(
+        accounts_dir, IDLE_WEIGHT_MAX_KEY, value, 0.0, MAX_IDLE_WEIGHT_MAX)
+
+
+SANITIZE_EXTRA_FEATURES_KEY = "sanitize_extra_features"
+SANITIZE_EXTRA_REWRITES_KEY = "sanitize_extra_rewrites"
+MAX_SANITIZE_EXTRA_FEATURES = 100
+MAX_SANITIZE_EXTRA_REWRITES = 100
+
+
+def _clean_sanitize_extra_features(items, strict=False):
+    if not isinstance(items, (list, tuple)):
+        if strict:
+            raise ValueError("sanitize_extra_features must be a list of strings")
+        return []
+    out = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, str):
+            if strict:
+                raise ValueError("sanitize_extra_features entries must be strings")
+            continue
+        trimmed = item.strip()
+        if not trimmed or trimmed in seen:
+            continue
+        seen.add(trimmed)
+        out.append(trimmed)
+        if len(out) >= MAX_SANITIZE_EXTRA_FEATURES:
+            break
+    return out
+
+
+def sanitize_extra_features(accounts_dir):
+    """Additional fingerprint feature substrings to detect in system/assistant text."""
+    return _clean_sanitize_extra_features(
+        load(accounts_dir).get(SANITIZE_EXTRA_FEATURES_KEY), strict=False)
+
+
+def set_sanitize_extra_features(accounts_dir, items):
+    """Validate and persist additional fingerprint feature substrings."""
+    if not isinstance(items, list):
+        raise ValueError("sanitize_extra_features must be a list")
+    cleaned = _clean_sanitize_extra_features(items, strict=True)
+    with _lock:
+        data = load(accounts_dir)
+        data[SANITIZE_EXTRA_FEATURES_KEY] = cleaned
+        save(accounts_dir, data)
+    return cleaned
+
+
+def _clean_sanitize_rewrite_pair(item, strict=False):
+    if isinstance(item, (list, tuple)):
+        if len(item) != 2:
+            if strict:
+                raise ValueError("sanitize_extra_rewrites pair must have 2 strings")
+            return None
+        old_raw, new_raw = item[0], item[1]
+    elif isinstance(item, dict):
+        if "from" in item:
+            old_raw = item["from"]
+        elif "pattern" in item:
+            old_raw = item["pattern"]
+        else:
+            if strict:
+                raise ValueError("sanitize_extra_rewrites object missing 'from'/'pattern'")
+            return None
+        if "to" in item:
+            new_raw = item["to"]
+        elif "replacement" in item:
+            new_raw = item["replacement"]
+        else:
+            if strict:
+                raise ValueError("sanitize_extra_rewrites object missing 'to'/'replacement'")
+            return None
+    else:
+        if strict:
+            raise ValueError("sanitize_extra_rewrites entries must be [old, new] or {from, to}")
+        return None
+    if not isinstance(old_raw, str) or not isinstance(new_raw, str):
+        if strict:
+            raise ValueError("sanitize_extra_rewrites old and new values must be strings")
+        return None
+    old_clean = old_raw.strip()
+    if not old_clean:
+        if strict:
+            raise ValueError("sanitize_extra_rewrites pattern cannot be empty")
+        return None
+    return [old_clean, new_raw]
+
+
+def _clean_sanitize_extra_rewrites(items, strict=False):
+    if not isinstance(items, (list, tuple)):
+        if strict:
+            raise ValueError("sanitize_extra_rewrites must be a list")
+        return []
+    out = []
+    for item in items:
+        pair = _clean_sanitize_rewrite_pair(item, strict=strict)
+        if pair is None:
+            continue
+        out.append(pair)
+        if len(out) >= MAX_SANITIZE_EXTRA_REWRITES:
+            break
+    return out
+
+
+def sanitize_extra_rewrites(accounts_dir):
+    """Additional [old, new] literal rewrite rules for system/assistant text."""
+    return _clean_sanitize_extra_rewrites(
+        load(accounts_dir).get(SANITIZE_EXTRA_REWRITES_KEY), strict=False)
+
+
+def set_sanitize_extra_rewrites(accounts_dir, items):
+    """Validate and persist additional sanitization rewrite rules."""
+    if not isinstance(items, list):
+        raise ValueError("sanitize_extra_rewrites must be a list")
+    cleaned = _clean_sanitize_extra_rewrites(items, strict=True)
+    with _lock:
+        data = load(accounts_dir)
+        data[SANITIZE_EXTRA_REWRITES_KEY] = cleaned
+        save(accounts_dir, data)
+    return cleaned

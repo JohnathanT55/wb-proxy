@@ -42,6 +42,7 @@ import platform
 import secrets
 import socket
 import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -630,6 +631,13 @@ def _resolve_tls_route(scheme, host, proxy_info=None):
             "127.0.0.1", "localhost", "::1"):
         return _python_route(
             mode, "non_https" if scheme != "https" else "loopback_target")
+    if proxy_info and proxy_info.get("scheme") in ("socks5", "socks5h"):
+        if mode == "node":
+            raise TlsBridgeUnavailable(
+                "socks5_proxy",
+                "TLS bridge cannot distinguish socks5 local DNS with SNI; "
+                "use Python TLS or auto mode")
+        return _python_route(mode, "socks5_proxy", fallback=True)
     ca_bundle = ca_bundle_path()
     if ca_bundle:
         if mode == "node":
@@ -1070,22 +1078,227 @@ class _PooledResponse(http.client.HTTPResponse):
         self._release()
 
 
+_SOCKS5_REP_ERRORS = {
+    0x01: "general SOCKS server failure",
+    0x02: "connection not allowed by ruleset",
+    0x03: "network unreachable",
+    0x04: "host unreachable",
+    0x05: "connection refused",
+    0x06: "TTL expired",
+    0x07: "command not supported",
+    0x08: "address type not supported",
+}
+
+
+def _recv_exact(sock, n):
+    """Read exactly n bytes from sock or raise OSError on premature EOF."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionResetError("SOCKS5 connection closed prematurely")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_resolve_local(target_host, target_port):
+    """Resolve target_host locally into deduplicated [(atyp, packed_bytes), ...]."""
+    host_clean = str(target_host or "").strip()
+    if host_clean.startswith("[") and host_clean.endswith("]"):
+        host_clean = host_clean[1:-1]
+    if not host_clean:
+        raise OSError("SOCKS5 empty target host")
+    for family, atyp in ((socket.AF_INET, 0x01), (socket.AF_INET6, 0x04)):
+        try:
+            return [(atyp, socket.inet_pton(family, host_clean))]
+        except OSError:
+            pass
+    infos = socket.getaddrinfo(
+        host_clean, int(target_port), type=socket.SOCK_STREAM)
+    candidates = []
+    seen = set()
+    for family, _socktype, _proto, _canonname, sockaddr in infos:
+        if family == socket.AF_INET:
+            atyp = 0x01
+            ip_str = sockaddr[0]
+        elif family == socket.AF_INET6:
+            atyp = 0x04
+            ip_str = sockaddr[0].split("%", 1)[0]
+        else:
+            continue
+        packed = socket.inet_pton(family, ip_str)
+        key = (atyp, packed)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(key)
+    if not candidates:
+        raise socket.gaierror(
+            "SOCKS5 local DNS returned no addresses for %s" % host_clean)
+    return candidates
+
+
+def _socks5_connect(proxy_info, target_host, target_port, timeout, remote_dns):
+    """Open a TCP tunnel via RFC 1928 + RFC 1929 SOCKS5/SOCKS5h proxy.
+
+    When remote_dns is False (socks5://), target_host is resolved locally and
+    sent as ATYP 0x01 (IPv4) or 0x04 (IPv6).
+    When remote_dns is True (socks5h://), target_host is sent verbatim as
+    ATYP 0x03 (domain name) without local DNS resolution.
+    """
+    if not proxy_info or not proxy_info.get("host"):
+        raise OSError("SOCKS5 invalid proxy configuration")
+    proxy_host = str(proxy_info["host"])
+    proxy_port = int(proxy_info["port"]) if proxy_info.get("port") else 1080
+    port_num = int(target_port)
+    if port_num <= 0 or port_num > 65535:
+        raise OSError("SOCKS5 invalid target port: %r" % (target_port,))
+    host_clean = str(target_host or "").strip()
+    if host_clean.startswith("[") and host_clean.endswith("]"):
+        host_clean = host_clean[1:-1]
+    if not host_clean:
+        raise OSError("SOCKS5 empty target host")
+
+    if remote_dns:
+        host_bytes = host_clean.encode("utf-8")
+        if not host_bytes or len(host_bytes) > 255:
+            raise OSError("SOCKS5 target hostname length out of range")
+        targets = [(0x03, bytes([len(host_bytes)]) + host_bytes)]
+    else:
+        targets = _socks5_resolve_local(host_clean, port_num)
+
+    user = str(proxy_info.get("user") or "")
+    password = str(proxy_info.get("password") or "")
+    has_auth = bool(user or password)
+    methods = b"\x00\x02" if has_auth else b"\x00"
+    port_bytes = struct.pack("!H", port_num)
+
+    last_err = None
+    for idx, (atyp, addr_payload) in enumerate(targets):
+        sock = None
+        retry_candidate = False
+        try:
+            sock = socket.create_connection((proxy_host, proxy_port), timeout)
+            sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+            ver, method = _recv_exact(sock, 2)
+            if ver != 0x05:
+                raise OSError("SOCKS5 invalid greeting version: 0x%02x" % ver)
+            if method == 0xFF:
+                raise OSError("SOCKS5 proxy rejected all auth methods")
+            if method == 0x02:
+                if not has_auth:
+                    raise OSError("SOCKS5 proxy requires username/password auth")
+                u_bytes = user.encode("utf-8")
+                p_bytes = password.encode("utf-8")
+                if len(u_bytes) > 255 or len(p_bytes) > 255:
+                    raise OSError("SOCKS5 credentials exceed 255 bytes")
+                sock.sendall(
+                    b"\x01" + bytes([len(u_bytes)]) + u_bytes
+                    + bytes([len(p_bytes)]) + p_bytes)
+                auth_ver, auth_status = _recv_exact(sock, 2)
+                if auth_ver != 0x01 or auth_status != 0x00:
+                    raise OSError(
+                        "SOCKS5 username/password authentication failed "
+                        "(status=0x%02x)" % auth_status)
+            elif method != 0x00:
+                raise OSError("SOCKS5 unsupported auth method: 0x%02x" % method)
+
+            req_pkt = b"\x05\x01\x00" + bytes([atyp]) + addr_payload + port_bytes
+            sock.sendall(req_pkt)
+
+            ver, rep, _rsv, bnd_atyp = _recv_exact(sock, 4)
+            if ver != 0x05:
+                raise OSError("SOCKS5 invalid reply version: 0x%02x" % ver)
+            if bnd_atyp == 0x01:
+                _recv_exact(sock, 4)
+            elif bnd_atyp == 0x03:
+                ln = _recv_exact(sock, 1)[0]
+                _recv_exact(sock, ln)
+            elif bnd_atyp == 0x04:
+                _recv_exact(sock, 16)
+            else:
+                raise OSError("SOCKS5 invalid bound ATYP: 0x%02x" % bnd_atyp)
+            _recv_exact(sock, 2)
+
+            if rep != 0x00:
+                retry_candidate = True
+                reason = _SOCKS5_REP_ERRORS.get(rep, "unknown error")
+                raise OSError(
+                    "SOCKS5 CONNECT failed: REP=0x%02x (%s)" % (rep, reason))
+            return sock
+        except Exception as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if retry_candidate and idx + 1 < len(targets):
+                continue
+            raise
+    raise last_err or OSError("SOCKS5 connect failed")
+
+
 class _PooledHTTPConnection(http.client.HTTPConnection):
     response_class = _PooledResponse
+    _wb_proxy_url = ""
+    _wb_socks_proxy = None
+    _wb_target_host = ""
+    _wb_target_port = 0
+
+    def connect(self):
+        if self._wb_socks_proxy:
+            target_host = self._wb_target_host or self.host
+            target_port = self._wb_target_port or self.port
+            remote_dns = (self._wb_socks_proxy.get("scheme") == "socks5h")
+            self.sock = _socks5_connect(
+                self._wb_socks_proxy, target_host, target_port,
+                self.timeout, remote_dns=remote_dns)
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return
+        http.client.HTTPConnection.connect(self)
 
 
 class _PooledHTTPSConnection(http.client.HTTPSConnection):
     response_class = _PooledResponse
     _wb_proxy_url = ""
     _wb_tls_route = None
+    _wb_socks_proxy = None
+    _wb_target_host = ""
+    _wb_target_port = 0
 
     def connect(self):
-        target_host = self._tunnel_host or self.host
-        target_port = (self._tunnel_port or 443) if self._tunnel_host else self.port
+        target_host = self._tunnel_host or self._wb_target_host or self.host
+        target_port = (
+            (self._tunnel_port or 443) if self._tunnel_host
+            else (self._wb_target_port or self.port)
+        )
         route = self._wb_tls_route
         if (route and route.get("route") == "bridge"
+                and not self._wb_socks_proxy
                 and target_host not in ("127.0.0.1", "localhost", "::1")):
             self._connect_via_tls_bridge(route, target_host, target_port)
+            return
+        if self._wb_socks_proxy:
+            remote_dns = (self._wb_socks_proxy.get("scheme") == "socks5h")
+            sock = _socks5_connect(
+                self._wb_socks_proxy, target_host, target_port,
+                self.timeout, remote_dns=remote_dns)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
+                self.sock = self._context.wrap_socket(
+                    sock, server_hostname=target_host)
+            except Exception:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                raise
             return
         http.client.HTTPSConnection.connect(self)
 
@@ -1344,18 +1557,19 @@ def _target_parts(url):
 
 
 def _split_proxy(proxy):
-    """拆分代理串 -> dict(scheme, user, password, host, port)，非 HTTP 代理返回 None。
+    """拆分代理串 -> dict(scheme, user, password, host, port)，不支持的代理返回 None。
 
-    语义与 urllib.request._parse_proxy 对齐（支持 http://user:pass@host:port 与
-    authority 形式 host:port），但只认 http 代理：socks5:// 之类的串返回 None，
-    调用方回退到 urllib 原路径（那条路本来也不支持它们），不在这里发明新行为。
+    支持 http / socks5 / socks5h 代理（含 user:pass@host:port 与 IPv6 [::1]:port）。
+    无 scheme 的 authority 形式（host:port）按 http 代理处理。
     """
     raw = str(proxy or "").strip()
     if not raw:
         return None
+    scheme = "http"
     if "://" in raw:
-        scheme, _, rest = raw.partition("://")
-        if scheme.strip().lower() != "http":
+        s, _, rest = raw.partition("://")
+        scheme = s.strip().lower()
+        if scheme not in ("http", "socks5", "socks5h"):
             return None
         authority = rest.split("/", 1)[0]
     else:
@@ -1380,8 +1594,14 @@ def _split_proxy(proxy):
         # 非数字端口：urllib 的 HTTPConnection 会抛 InvalidURL。这里当作「池处理
         # 不了」，回退原路径，错误形状与改动前完全一致。
         return None
-    return {"scheme": "http", "user": user or "", "password": password or "",
+    return {"scheme": scheme, "user": user or "", "password": password or "",
             "host": host, "port": port}
+
+
+def is_socks_proxy(proxy):
+    """True when ``proxy`` parses as a socks5:// or socks5h:// proxy."""
+    info = _split_proxy(proxy)
+    return bool(info and info.get("scheme") in ("socks5", "socks5h"))
 
 
 def _proxy_auth_header(proxy_info):
@@ -1397,9 +1617,10 @@ def _proxy_auth_header(proxy_info):
 
 
 def _proxy_url(proxy_info):
-    """Restore an HTTP proxy URL, including percent-encoded credentials."""
+    """Restore a proxy URL, including percent-encoded credentials."""
     if not proxy_info:
         return ""
+    scheme = str(proxy_info.get("scheme") or "http").lower()
     host = str(proxy_info.get("host") or "")
     if not host:
         return ""
@@ -1415,7 +1636,7 @@ def _proxy_url(proxy_info):
             urllib.parse.quote(password, safe=""),
             authority,
         )
-    return "http://" + authority
+    return "%s://%s" % (scheme, authority)
 
 
 def _proxy_bypassed(host):
@@ -1443,6 +1664,24 @@ def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
       HTTP 目标直接把绝对 URL 当请求目标发给代理。
     """
     if proxy_info:
+        if proxy_info.get("scheme") in ("socks5", "socks5h"):
+            if scheme == "https":
+                context = (None if route and route.get("route") == "bridge"
+                           else shared_ssl_context())
+                conn = _PooledHTTPSConnection(
+                    host, port, timeout=timeout, context=context)
+                conn._wb_proxy_url = _proxy_url(proxy_info)
+                conn._wb_tls_route = route
+                conn._wb_socks_proxy = proxy_info
+                conn._wb_target_host = host
+                conn._wb_target_port = port
+                return conn
+            conn = _PooledHTTPConnection(host, port, timeout=timeout)
+            conn._wb_proxy_url = _proxy_url(proxy_info)
+            conn._wb_socks_proxy = proxy_info
+            conn._wb_target_host = host
+            conn._wb_target_port = port
+            return conn
         # urllib 的默认端口由连接类决定（HTTPSConnection=443 / HTTPConnection=80），
         # 代理串没写端口时保持一致。
         proxy_port = int(proxy_info["port"]) if proxy_info["port"] else (
@@ -1470,6 +1709,43 @@ def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
         conn._wb_tls_route = route
         return conn
     return _PooledHTTPConnection(host, port, timeout=timeout)
+
+
+def build_socks_opener(proxy):
+    """Build a urllib OpenerDirector routed through a socks5:// or socks5h:// proxy.
+
+    Returns None if ``proxy`` is not a valid SOCKS5/SOCKS5h proxy URL.
+    """
+    proxy_info = _split_proxy(proxy)
+    if not proxy_info or proxy_info.get("scheme") not in ("socks5", "socks5h"):
+        return None
+    proxy_url_str = _proxy_url(proxy_info)
+
+    class _SocksHTTPConn(_PooledHTTPConnection):
+        _wb_proxy_url = proxy_url_str
+        _wb_socks_proxy = proxy_info
+
+    class _SocksHTTPSConn(_PooledHTTPSConnection):
+        _wb_proxy_url = proxy_url_str
+        _wb_socks_proxy = proxy_info
+
+    class _SocksHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_SocksHTTPConn, req)
+
+    class _SocksHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            ctx = (self._context if self._context is not None
+                   else shared_ssl_context())
+            return self.do_open(
+                _SocksHTTPSConn, req,
+                context=ctx, check_hostname=self._check_hostname)
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SocksHTTPHandler(),
+        _SocksHTTPSHandler(),
+    )
 
 
 def _host_header_value(url):
@@ -1648,8 +1924,9 @@ def _request_headers(req, scheme, proxy_info, ordered_headers=None):
     else:
         for name, value in ordered_headers:
             headers[name] = value
-    if proxy_info and scheme == "http":
-        # HTTP 目标经代理：认证头随请求发给代理（HTTPS 目标的认证头在 CONNECT 里）
+    if proxy_info and proxy_info.get("scheme") == "http" and scheme == "http":
+        # HTTP 目标经 HTTP 代理：认证头随请求发给代理（HTTPS 目标的认证头在 CONNECT 里；
+        # SOCKS5/SOCKS5h 在握手阶段完成认证，绝不向目标站发 Proxy-Authorization）
         auth = _proxy_auth_header(proxy_info)
         if auth:
             headers["Proxy-authorization"] = auth
@@ -1760,8 +2037,9 @@ def urlopen(req, timeout=30, proxy="", headers=None):
     proxy_raw = str(proxy or "").strip()
     # 系统旁路清单命中时按直连处理（键也回到直连的池）——与 urllib 一致。
     proxy_info, proxy_raw = _fold_bypassed(host, proxy_raw)
-    if proxy_info and scheme == "http":
-        # 经代理的 HTTP 请求：请求目标是绝对 URL（urllib set_proxy 同款）
+    if proxy_info and proxy_info.get("scheme") == "http" and scheme == "http":
+        # 经 HTTP 代理的 HTTP 请求：请求目标是绝对 URL（urllib set_proxy 同款）；
+        # SOCKS5/SOCKS5h 隧道直接连接目标，仍发相对 selector
         selector = req.full_url
     ordered_headers = _exact_header_pairs(
         headers if headers is not None else getattr(req, "wb_exact_headers", None))

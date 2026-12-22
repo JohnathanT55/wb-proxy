@@ -19,6 +19,7 @@ import wb_pool_scope
 import wb_activity
 import wb_atrest
 import wb_catalog
+import wb_cost_ledger
 import wb_identity
 import wb_settings
 import wb_tiers
@@ -285,9 +286,12 @@ def opener_for_proxy(proxy):
     with _OPENER_LOCK:
         opener = _OPENER_CACHE.get(proxy)
         if opener is None:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
+            if wb_upstream_pool.is_socks_proxy(proxy):
+                opener = wb_upstream_pool.build_socks_opener(proxy)
+            if opener is None:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                )
             _OPENER_CACHE[proxy] = opener
         return opener
 
@@ -1061,10 +1065,29 @@ class Account(object):
         # activity (issue #521). Accounts written before this field existed
         # follow `enabled`, so a disabled account stays fully off until the
         # operator opts it back in.
-        raw_tasks_enabled = data.get("tasksEnabled")
-        self.tasks_enabled = (bool(raw_tasks_enabled)
-                              if raw_tasks_enabled is not None
-                              else bool(self.enabled))
+        # Deterministic fail-safe precedence: if both tasksEnabled and
+        # skip_tasks/skipTasks are present and disagree, skip_tasks=True wins.
+        self._tasks_enabled_explicit = any(
+            k in data and data[k] is not None
+            for k in ("skip_tasks", "skipTasks", "tasksEnabled")
+        )
+        if "skip_tasks" in data and data["skip_tasks"] is not None:
+            skip_val = bool(data["skip_tasks"])
+            if "tasksEnabled" in data and data["tasksEnabled"] is not None:
+                self.tasks_enabled = bool(data["tasksEnabled"]) and (not skip_val)
+            else:
+                self.tasks_enabled = not skip_val
+        elif "skipTasks" in data and data["skipTasks"] is not None:
+            skip_val = bool(data["skipTasks"])
+            if "tasksEnabled" in data and data["tasksEnabled"] is not None:
+                self.tasks_enabled = bool(data["tasksEnabled"]) and (not skip_val)
+            else:
+                self.tasks_enabled = not skip_val
+        elif "tasksEnabled" in data and data["tasksEnabled"] is not None:
+            self.tasks_enabled = bool(data["tasksEnabled"])
+        else:
+            self.tasks_enabled = bool(self.enabled)
+        self.last_used_at = 0.0
         # 手动调度权重（面板按账号设置，1 = 不干预）。随凭证档持久化：这是
         # 用户的明确分派意图，不该在重启后悄悄回到默认。非法值一律回落 1，
         # 坏数据不至于让账号加载失败。
@@ -1314,6 +1337,7 @@ class Account(object):
             "proxy": self.proxy_legacy,
             "enabled": self.enabled,
             "tasksEnabled": bool(self.tasks_enabled),
+            "skip_tasks": (not bool(self.tasks_enabled)),
             "weight": self.weight,
             "note": self.note,
             "group": self.group,
@@ -1399,6 +1423,7 @@ class Account(object):
             "enterpriseId": self.enterprise_id,
             "enabled": bool(self.enabled),
             "tasksEnabled": bool(self.tasks_enabled),
+            "skip_tasks": (not bool(self.tasks_enabled)),
             "weight": int(self.weight),
             "note": self.note,
             "group": self.group,
@@ -4064,6 +4089,7 @@ class Account(object):
             self.last_error_detail = ""
             self.cooldown_until = 0.0
             self.token_expired = False
+            self.last_used_at = time.time()
 
     def throttle_wait(self, model=None):
         """Seconds until this account can serve `model` again (0 = right now)."""
@@ -4515,6 +4541,37 @@ NON_ACCOUNT_FILES = ("settings.json", "active_realm.json")
 NON_ACCOUNT_FILES = ("settings.json", "active_realm.json", "model_windows.json", "quota_scan.json")
 
 
+def _realm_matches(account_realm, realm):
+    if realm is None or realm == "":
+        return True
+    if isinstance(realm, str):
+        return account_realm == realm
+    return account_realm in realm
+
+
+def _is_multi_realm(realm):
+    return realm is not None and not isinstance(realm, str)
+
+
+def _realm_restriction_held(realm):
+    for mod_name in ("__main__", "wb_proxy"):
+        mod = sys.modules.get(mod_name)
+        fn = getattr(mod, "restriction_hold_remaining", None) if mod is not None else None
+        if callable(fn):
+            try:
+                if fn(realm) > 0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _eff_model(account, model, model_resolver):
+    if model_resolver is not None:
+        return model_resolver(account)
+    return model
+
+
 class AccountPool(object):
     def __init__(self, directory, log=None):
         self.dir = directory
@@ -4539,6 +4596,15 @@ class AccountPool(object):
         # 手动权重优先（面板按账号设置，weight > 1 才生效）的平滑加权轮询
         # 累计值，键是 uid：与前两条偏好各自的轮次分开。派生值，不落盘。
         self._manual_weights = {}
+        # 成本账本 + 空闲时间公平轮转状态与配置（R4-2）
+        self._started_at = time.time()
+        self.cost_ledger = wb_cost_ledger.CostLedger()
+        self._fairness_weights = {}
+        self.cost_ledger_enabled = True
+        self.idle_weight_per_hour = wb_settings.DEFAULT_IDLE_WEIGHT_PER_HOUR
+        self.idle_weight_max = wb_settings.DEFAULT_IDLE_WEIGHT_MAX
+        self._fairness_settings_stamp = None
+        self.apply_fairness_settings()
         # 页内轮转（超限对话）的每页游标，键是 (页号, 页大小)；整池轮转仍用
         # _cursor，两条轮转互不挪动对方的位置。派生值，不落盘。
         self._page_cursors = {}
@@ -4563,6 +4629,7 @@ class AccountPool(object):
                     self.accounts.append(account)
             self.apply_reserve_credits()
             self.apply_expiring_window()
+            self.apply_fairness_settings()
             # 6004 的恢复时间跨重启有效：把还在恢复时间内的组合重新挂成模型
             # 冷却，否则重启会把它们重新放出去，直到下次撞 429 才又停。
             self.restore_model_caps()
@@ -4658,6 +4725,12 @@ class AccountPool(object):
                     account.banned_at = existing.banned_at
                     account.enabled = False
                     account.tasks_enabled = False
+                elif not getattr(account, "_tasks_enabled_explicit", False):
+                    account.tasks_enabled = existing.tasks_enabled
+                account.last_used_at = max(
+                    float(getattr(account, "last_used_at", 0.0) or 0.0),
+                    float(getattr(existing, "last_used_at", 0.0) or 0.0),
+                )
                 if not account.credits and existing.credits:
                     account.credits = existing.credits
                 # 重新登录 / 扫码换 token 不该丢掉已经读到的档位（#505）。
@@ -4682,6 +4755,7 @@ class AccountPool(object):
             self.apply_proxy_slots()
             self.apply_reserve_credits()
             self.apply_expiring_window()
+            self.apply_fairness_settings()
             return account
 
     def remove(self, uid):
@@ -4793,6 +4867,34 @@ class AccountPool(object):
         account.tasks_enabled = bool(tasks_enabled)
         account.save(self.dir)
         return account.public()
+
+    def set_tasks_enabled_many(self, uids, tasks_enabled):
+        """Toggle task participation for selected accounts without changing API dispatch."""
+        wanted = {str(uid) for uid in uids if uid}
+        changed = []
+        with self._lock:
+            for account in self.accounts:
+                if str(account.uid) not in wanted:
+                    continue
+                account.tasks_enabled = bool(tasks_enabled)
+                account.save(self.dir)
+                changed.append(account.uid)
+        return changed
+
+    def set_all_tasks_enabled(self, tasks_enabled, group=None, realm=None):
+        """Toggle task participation across a group, realm, or whole pool without changing API dispatch."""
+        group_filter = str(group or "").strip() if group is not None else ""
+        changed = []
+        with self._lock:
+            for account in self.accounts:
+                if not _realm_matches(account.realm, realm):
+                    continue
+                if group_filter and account.group != group_filter:
+                    continue
+                account.tasks_enabled = bool(tasks_enabled)
+                account.save(self.dir)
+                changed.append(account.uid)
+        return changed
 
     def set_weight(self, uid, weight):
         """设置账号的手动调度权重（1-100，1 = 不干预），落盘并回公共视图。"""
@@ -5154,8 +5256,42 @@ class AccountPool(object):
             moved.append(uid)
         return moved
 
+    def apply_fairness_settings(self, cost_enabled=None, per_hour=None, max_bonus=None):
+        """Sync cost-ledger and idle-weight fairness configuration from settings.json."""
+        directory = getattr(self, "dir", "") or ""
+        if directory:
+            try:
+                st = os.stat(wb_settings.settings_path(directory))
+                self._fairness_settings_stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._fairness_settings_stamp = None
+            if cost_enabled is None:
+                cost_enabled = wb_settings.cost_ledger_enabled(directory)
+            if per_hour is None:
+                per_hour = wb_settings.idle_weight_per_hour(directory)
+            if max_bonus is None:
+                max_bonus = wb_settings.idle_weight_max(directory)
+        if cost_enabled is not None:
+            self.cost_ledger_enabled = bool(cost_enabled)
+        if per_hour is not None:
+            self.idle_weight_per_hour = float(per_hour)
+        if max_bonus is not None:
+            self.idle_weight_max = float(max_bonus)
+
+    def _sync_fairness_settings_if_needed(self):
+        directory = getattr(self, "dir", "") or ""
+        if not directory:
+            return
+        try:
+            st = os.stat(wb_settings.settings_path(directory))
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp is not None and stamp != getattr(self, "_fairness_settings_stamp", None):
+            self.apply_fairness_settings()
+
     def count_ready(self, realm=None, model=None, allowed=None, refresh=True,
-                    scope=None):
+                    scope=None, model_resolver=None):
         """How many accounts can serve right now.
 
         `refresh=False` keeps the count read-only: `Account.ready()` normally
@@ -5163,17 +5299,21 @@ class AccountPool(object):
         "how many accounts are left" must not turn into a network call per
         model (issue #667).
         """
+        multi_realm = _is_multi_realm(realm)
         with self._lock:
-            snapshot = [a for a in self.accounts if not realm or a.realm == realm]
+            snapshot = [a for a in self.accounts if _realm_matches(a.realm, realm)]
+        if multi_realm:
+            snapshot = [a for a in snapshot if not _realm_restriction_held(a.realm)]
         if scope is not None:
             snapshot = [a for a in snapshot if wb_pool_scope.in_scope(a, scope)]
         return sum(1 for a in snapshot
                    if a.enabled and a.access_token
-                   and a.ready(model=model, refresh=refresh)
+                   and a.ready(model=_eff_model(a, model, model_resolver),
+                               refresh=refresh)
                    and (allowed is None or a.uid in allowed))
 
     def pick_for_session(self, realm=None, session_key=None, exclude=None, model=None,
-                         page=None, allowed=None, scope=None):
+                         page=None, allowed=None, scope=None, model_resolver=None):
         """Pick the account for one turn of a conversation.
 
         Three shapes, in order of preference:
@@ -5191,6 +5331,7 @@ class AccountPool(object):
           every oversized body onto a single account.
         """
         exclude = exclude or set()
+        multi_realm = _is_multi_realm(realm)
         # A page that covers the whole realm is not a page at all: every
         # oversized conversation would rotate through the entire pool and lose
         # its prefix cache every turn (issue #718). Bind it like a normal
@@ -5199,7 +5340,8 @@ class AccountPool(object):
         if page is not None:
             with self._lock:
                 pool_size = sum(1 for a in self.accounts
-                                if (not realm or a.realm == realm)
+                                if _realm_matches(a.realm, realm)
+                                and (not multi_realm or not _realm_restriction_held(a.realm))
                                 and (scope is None
                                      or wb_pool_scope.in_scope(a, scope)))
             try:
@@ -5218,17 +5360,22 @@ class AccountPool(object):
                 account = self.get(uid)
                 if scope is not None and not wb_pool_scope.in_scope(account, scope):
                     account = None
-                if account and account.realm == realm and account.ready(model=model):
+                if (account and _realm_matches(account.realm, realm)
+                        and (not multi_realm or not _realm_restriction_held(account.realm))
+                        and account.ready(model=_eff_model(account, model, model_resolver))):
+                    account.last_used_at = time.time()
                     self.affinity.bind(session_key, uid)
                     return account
         account = self.pick(realm=realm, exclude=exclude, model=model,
                             page=None if whole_pool_page else page,
-                            allowed=allowed, scope=scope)
+                            allowed=allowed, scope=scope,
+                            model_resolver=model_resolver)
         if account is None and page is not None:
             # The page has nobody usable right now. Serving the conversation
             # from outside it beats not serving it at all.
             account = self.pick(realm=realm, exclude=exclude, model=model,
-                                allowed=allowed, scope=scope)
+                                allowed=allowed, scope=scope,
+                                model_resolver=model_resolver)
         # A page conversation is not bound on purpose: its rotation is what keeps
         # every account of the page warm, and a binding would pin it back to one
         # (the state it was released from). The page cursor carries its rotation.
@@ -5237,10 +5384,13 @@ class AccountPool(object):
         return account
 
     def pick(self, realm=None, exclude=None, model=None, page=None, allowed=None,
-             scope=None):
+             scope=None, model_resolver=None):
         exclude = exclude or set()
+        multi_realm = _is_multi_realm(realm)
         with self._lock:
-            snapshot = [a for a in self.accounts if not realm or a.realm == realm]
+            snapshot = [a for a in self.accounts if _realm_matches(a.realm, realm)]
+        if multi_realm:
+            snapshot = [a for a in snapshot if not _realm_restriction_held(a.realm)]
         if scope is not None:
             snapshot = [a for a in snapshot if wb_pool_scope.in_scope(a, scope)]
         if allowed is not None:
@@ -5262,21 +5412,29 @@ class AccountPool(object):
         # 流量也多，但同层之内仍有轮转，谁也不独占。它们此刻都不可用（冷却、
         # 限额、被排除）时照旧落回下面的自动偏好与轮询，一条偏好卡不住池子。
         # 全部权重都是 1（默认）时这一层直接返回 None，分派与从前完全一致。
-        account = self._pick_weighted_first(snapshot, exclude, model)
+        account = self._pick_weighted_first(
+            snapshot, exclude, model, model_resolver=model_resolver)
+        if account is None:
+            account = self._pick_expiring_first(
+                snapshot, exclude, model, model_resolver=model_resolver)
+        if account is None:
+            # 剩余用量优先调度（开关默认关）：估计剩余接近耗尽的 (账号, 模型) 接着
+            # 被优先交出（见 _pick_remaining_first）。权重表为空时这条路径直接
+            # 返回 None，落到与从前完全相同的纯轮询上。
+            account = self._pick_remaining_first(
+                snapshot, exclude, model, model_resolver=model_resolver)
+        if account is None:
+            account = self._pick_fairness_first(
+                snapshot, exclude, model, model_resolver=model_resolver)
+        if account is None:
+            account = self._rotate_pick(
+                snapshot, exclude, model, cursor_key=page,
+                model_resolver=model_resolver)
         if account is not None:
-            return account
-        account = self._pick_expiring_first(snapshot, exclude, model)
-        if account is not None:
-            return account
-        # 剩余用量优先调度（开关默认关）：估计剩余接近耗尽的 (账号, 模型) 接着
-        # 被优先交出（见 _pick_remaining_first）。权重表为空时这条路径直接
-        # 返回 None，落到与从前完全相同的纯轮询上。
-        account = self._pick_remaining_first(snapshot, exclude, model)
-        if account is not None:
-            return account
-        return self._rotate_pick(snapshot, exclude, model, cursor_key=page)
+            account.last_used_at = time.time()
+        return account
 
-    def _pick_weighted_first(self, snapshot, exclude, model):
+    def _pick_weighted_first(self, snapshot, exclude, model, model_resolver=None):
         """手动权重 > 1 的账号优先接单，或 None（没有可交的）。
 
         与临期积分那条同款的两层结构，只是这层的权重来自用户在面板上的明确
@@ -5292,14 +5450,15 @@ class AccountPool(object):
                 continue
             if int(getattr(account, "weight", 1) or 1) <= 1:
                 continue
-            if not account.ready(model=model):
+            eff_model = _eff_model(account, model, model_resolver)
+            if not account.ready(model=eff_model):
                 continue
             ready.append((account, account.uid, int(account.weight)))
         if not ready:
             return None
         return self._smooth_weighted_pick(ready, "_manual_weights")
 
-    def _pick_expiring_first(self, snapshot, exclude, model):
+    def _pick_expiring_first(self, snapshot, exclude, model, model_resolver=None):
         """Serve the in-window accounts first, or None when none can.
 
         Within the window the pick is a weighted round-robin: an account's
@@ -5314,7 +5473,9 @@ class AccountPool(object):
         urgent = [a for a in snapshot if a.in_expiring_window()]
         if not urgent:
             return None
-        ready = [a for a in urgent if a.uid not in exclude and a.ready(model=model)]
+        ready = [a for a in urgent
+                 if a.uid not in exclude
+                 and a.ready(model=_eff_model(a, model, model_resolver))]
         if not ready:
             return None
         return self._weighted_pick(ready)
@@ -5364,7 +5525,7 @@ class AccountPool(object):
             amount_weight = 1.0 + math.log10(1.0 + float(amount))
         return max(1, int(round(urgency * amount_weight * EXPIRY_WEIGHT_SCALE)))
 
-    def _pick_remaining_first(self, snapshot, exclude, model):
+    def _pick_remaining_first(self, snapshot, exclude, model, model_resolver=None):
         """剩余估算接近耗尽的 (账号, 模型) 优先接单，或 None（没有可交的）。
 
         与临期积分那条同款的两层结构：只有权重 > 1（快达到估计限额）的组合
@@ -5374,8 +5535,6 @@ class AccountPool(object):
         卡死。剩余为 0 与没有预算样本的组合由 wb_proxy 侧就不进表：前者没有
         「先用掉」的意义（冷却中的本来也不可用），后者没有可比较的尺度。
         """
-        if not model:
-            return None
         table = self._remaining_weights
         if not table:
             return None
@@ -5383,18 +5542,63 @@ class AccountPool(object):
         for account in snapshot:
             if account.uid in exclude:
                 continue
-            weight = table.get((account.uid, model))
+            eff_model = _eff_model(account, model, model_resolver)
+            if not eff_model:
+                continue
+            weight = table.get((account.uid, eff_model))
             if weight is None or weight <= 1:
                 continue
-            if not account.ready(model=model):
+            if not account.ready(model=eff_model):
                 continue
-            ready.append((account, weight))
+            ready.append((account, (account.uid, eff_model), weight))
         if not ready:
             return None
         return self._smooth_weighted_pick(
-            [(account, (account.uid, model), weight) for account, weight in ready],
+            ready,
             "_remaining_pick_state",
             keep_uids=set(a.uid for a in snapshot))
+
+    def _pick_fairness_first(self, snapshot, exclude, model, model_resolver=None):
+        """Cost-ledger + idle-weight smooth weighted round-robin, or None on equal weights."""
+        self._sync_fairness_settings_if_needed()
+        cost_enabled = bool(getattr(self, "cost_ledger_enabled", True))
+        per_hour = float(getattr(self, "idle_weight_per_hour", 0.5) or 0.0)
+        max_bonus = float(getattr(self, "idle_weight_max", 5.0) or 0.0)
+        ledger = getattr(self, "cost_ledger", None)
+        if (not cost_enabled or ledger is None) and (per_hour <= 0.0 or max_bonus <= 0.0):
+            return None
+        ready = []
+        for account in snapshot:
+            if account.uid in exclude:
+                continue
+            eff_model = _eff_model(account, model, model_resolver)
+            if not account.ready(model=eff_model):
+                continue
+            ready.append((account, eff_model))
+        if len(ready) <= 1:
+            return None
+        now = time.time()
+        started_at = float(getattr(self, "_started_at", now) or now)
+        entries = []
+        weights = []
+        for account, eff_model in ready:
+            base_w = (ledger.cost_weight(account.uid, eff_model, now=now)
+                      if (cost_enabled and ledger is not None and eff_model)
+                      else 1.0)
+            bonus = wb_cost_ledger.idle_bonus(
+                getattr(account, "last_used_at", 0.0),
+                started_at,
+                getattr(account, "added_at", 0.0),
+                now,
+                per_hour,
+                max_bonus,
+            )
+            scaled = max(1, int(round((base_w + bonus) * 100)))
+            entries.append((account, account.uid, scaled))
+            weights.append(scaled)
+        if len(set(weights)) <= 1:
+            return None
+        return self._smooth_weighted_pick(entries, "_fairness_weights")
 
     def _weighted_pick(self, ready):
         """临期积分那条的入口：在窗口内的账号之间平滑加权轮询。"""
@@ -5496,7 +5700,7 @@ class AccountPool(object):
         self._page_order_cache = (uids, ranks)
         return ranks
 
-    def _rotate_pick(self, group, exclude, model, cursor_key=None):
+    def _rotate_pick(self, group, exclude, model, cursor_key=None, model_resolver=None):
         """Round-robin one group of accounts, advancing its cursor.
 
         The whole-pool rotation keeps the single `_cursor` it always had. A
@@ -5514,7 +5718,7 @@ class AccountPool(object):
             account = group[index]
             if account.uid in exclude:
                 continue
-            if account.ready(model=model):
+            if account.ready(model=_eff_model(account, model, model_resolver)):
                 with self._lock:
                     if cursor_key is not None:
                         self._page_cursors[cursor_key] = (index + 1) % total
@@ -5602,19 +5806,19 @@ class AccountPool(object):
         return pick["id"], pick["url"]
 
     def start_login(self, realm="intl", platform="CLI", proxy_slot=None,
-                    taken_slots=(), expected_uid=""):
+                    taken_slots=(), expected_uid="", region=None):
         auto_slot = str(proxy_slot or "").strip() == LOGIN_SLOT_AUTO
         slot_id, proxy_url = self._login_proxy(proxy_slot, taken_slots)
         try:
             return self._start_login(realm, platform, slot_id, proxy_url, auto_slot,
-                                     expected_uid=expected_uid)
+                                     expected_uid=expected_uid, region=region)
         finally:
             if auto_slot and slot_id:  # explicit picks never reserved anything
                 with self._lock:
                     self._login_slot_reserved.discard(slot_id)
 
     def _start_login(self, realm, platform, slot_id, proxy_url, auto_slot,
-                     expected_uid=""):
+                     expected_uid="", region=None):
         cfg = get_realm_config(realm)
         url = "%s%s?platform=%s" % (cfg["chat_upstream"], AUTH_STATE_PATH, urllib.parse.quote(str(platform)))
         headers = {
@@ -5632,13 +5836,16 @@ class AccountPool(object):
         auth_url = data.get("authUrl")
         if not state or not auth_url:
             raise RuntimeError("auth/state returned no state/authUrl: %s" % payload)
+        region_code = str(region or "").strip().upper()
         with self._lock:
             self.logins[state] = {"created": time.time(), "platform": platform,
                                   "realm": realm, "proxy_slot": slot_id,
                                   "proxy": proxy_url, "auto_slot": auto_slot,
-                                  "expected_uid": str(expected_uid or "").strip()}
+                                  "expected_uid": str(expected_uid or "").strip(),
+                                  "region": region_code}
         return {"state": state, "authUrl": auth_url, "realm": realm,
-                "platform": platform, "proxySlot": slot_id, "proxy": proxy_url}
+                "platform": platform, "proxySlot": slot_id, "proxy": proxy_url,
+                "region": region_code}
 
     def poll_login(self, state):
         state = str(state or "").strip()
@@ -5724,11 +5931,23 @@ class AccountPool(object):
             "proxySlot": slot_id,
         })
         self.add(account)
-        if realm == "cn":
+        if realm == "cn" and account.task_active():
             try: account.checkin(trigger="account_add")
             except Exception: pass
+        region_status = None
+        if realm == "intl" and not account.account_banned:
+            try:
+                import wb_region
+                region_status = wb_region.complete_intl_onboarding(
+                    account, region_code=info.get("region") or None
+                )
+            except Exception as exc:
+                region_status = {"ok": False, "msg": str(exc)}
         with self._lock: self.logins.pop(state, None)
-        return {"status": "ok", "account": account.public()}
+        res = {"status": "ok", "account": account.public()}
+        if region_status is not None:
+            res["regionStatus"] = region_status
+        return res
 
     def cancel_login(self, state):
         with self._lock: return self.logins.pop(state, None) is not None
@@ -5773,7 +5992,7 @@ class AccountPool(object):
             "enabled": True,
         })
         self.add(account)
-        if detected_realm == "cn":
+        if detected_realm == "cn" and account.task_active():
             try: account.checkin(trigger="account_import")
             except Exception: pass
         return account
@@ -6060,7 +6279,7 @@ def normalise_import_row(row, realm=None):
     # is milliseconds, which normalize_epoch() below converts to seconds.
     if (isinstance(row, dict) and "access_token" in row
             and "accessToken" not in row):
-        row = {
+        mapped = {
             "uid": row.get("uid"),
             "nickname": row.get("nickname") or row.get("email") or "",
             "domain": row.get("domain"),
@@ -6069,6 +6288,10 @@ def normalise_import_row(row, realm=None):
             "expiresAt": row.get("expires_at"),
             "source": "cockpit",
         }
+        for key in ("skip_tasks", "skipTasks", "tasksEnabled"):
+            if key in row and row[key] is not None:
+                mapped[key] = row[key]
+        row = mapped
     auth = row.get("auth") if isinstance(row.get("auth"), dict) else None
     profile = row.get("account") if isinstance(row.get("account"), dict) else None
 
@@ -6119,8 +6342,10 @@ def normalise_import_row(row, realm=None):
     if not uid:
         raise ValueError("cannot determine uid (no uid field and no sub claim)")
 
+    skip_tasks = pick("skip_tasks")
+    skip_tasks_camel = pick("skipTasks")
     tasks_enabled = pick("tasksEnabled")
-    return {
+    out = {
         "uid": uid,
         "nickname": str(pick("nickname") or ""),
         "domain": domain_for_realm(detected, pick("domain")),
@@ -6135,11 +6360,22 @@ def normalise_import_row(row, realm=None):
         "source": str(pick("source") or (SOURCE_API_KEY if api_key else "import")),
         "group": str(pick("group") or "").strip()[:64],
         "enabled": True,
-        # Imported accounts start with tasks on (they are new to this pool);
-        # an export that carries the flag keeps the operator's choice.
-        "tasksEnabled": (bool(tasks_enabled)
-                         if tasks_enabled is not None else True),
         # Volatile state is intentionally reset - see VOLATILE_FIELDS.
         "lastError": "",
         "cooldownUntil": 0.0,
     }
+    if skip_tasks is not None:
+        skip_val = bool(skip_tasks)
+        resolved = (bool(tasks_enabled) and (not skip_val)) if tasks_enabled is not None else (not skip_val)
+        out["tasksEnabled"] = resolved
+        out["skip_tasks"] = not resolved
+    elif skip_tasks_camel is not None:
+        skip_val = bool(skip_tasks_camel)
+        resolved = (bool(tasks_enabled) and (not skip_val)) if tasks_enabled is not None else (not skip_val)
+        out["tasksEnabled"] = resolved
+        out["skip_tasks"] = not resolved
+    elif tasks_enabled is not None:
+        resolved = bool(tasks_enabled)
+        out["tasksEnabled"] = resolved
+        out["skip_tasks"] = not resolved
+    return out
