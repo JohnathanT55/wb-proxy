@@ -1,0 +1,10 @@
+.git
+data/
+unraid-compose/
+image/
+metadata/
+**/__pycache__/
+*.pyc
+README.md
+.gitignore
+app/catalog/
