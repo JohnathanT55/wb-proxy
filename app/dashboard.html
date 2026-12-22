@@ -13828,14 +13828,20 @@ async function openCompensationModal(uid){
       ? ('国内版算力故障补偿 · ' + (acc ? (acc.nickname || COMP_MODAL_UID.slice(0, 8)) : COMP_MODAL_UID.slice(0, 8)))
       : '国内版算力故障补偿（批量）';
   }
-  if(claimBtn) claimBtn.textContent = COMP_MODAL_UID ? '领取该账号补偿' : '一键领取全部可用补偿';
+  if(claimBtn){
+    claimBtn.textContent = COMP_MODAL_UID ? '领取该账号补偿' : '一键领取全部可用补偿';
+    claimBtn.disabled = true;
+    claimBtn.title = '正在查询补偿状态…';
+  }
   if(m) m.classList.add('show');
   await refreshCompensationModal();
 }
 async function refreshCompensationModal(btn){
   const body = document.getElementById('compModalBody');
+  const claimBtn = document.getElementById('btnCompClaim');
   if(body) body.innerHTML = '<div class="empty">正在查询补偿状态（只读）…</div>';
   if(btn) btn.disabled = true;
+  if(claimBtn){ claimBtn.disabled = true; claimBtn.title = '正在查询补偿状态…'; }
   try{
     const url = COMP_MODAL_UID
       ? ('/accounts/compensation?uid=' + encodeURIComponent(COMP_MODAL_UID))
@@ -13844,8 +13850,10 @@ async function refreshCompensationModal(btn){
     const rows = Array.isArray(r.results) ? r.results : [];
     if(!rows.length){
       if(body) body.innerHTML = '<div class="empty">未找到符合条件的国内版个人账号</div>';
+      if(claimBtn){ claimBtn.disabled = true; claimBtn.title = '当前无可领取补偿的账号'; }
       return;
     }
+    let claimableCount = 0;
     const html = '<div class="table-wrap"><table class="data-cards"><thead><tr>'
       + '<th style="text-align:left">账号</th>'
       + '<th style="text-align:center">状态</th>'
@@ -13854,27 +13862,42 @@ async function refreshCompensationModal(btn){
       + '</tr></thead><tbody>'
       + rows.map(row => {
           const name = row.nickname || String(row.uid || '').slice(0, 8);
+          const isInactive = row.active === false;
+          const isClaimable = (typeof row.claimable === 'boolean')
+            ? row.claimable
+            : (!row.skipped && !!row.ok && !row.claimed && !isInactive && Number(row.credit_num || 0) > 0);
+          if(isClaimable) claimableCount += 1;
           const badge = row.skipped
             ? '<span class="badge off">已跳过</span>'
             : (!row.ok
                 ? '<span class="badge bad">查询失败</span>'
                 : (row.claimed
                     ? '<span class="badge ok">已领取</span>'
-                    : (Number(row.credit_num || 0) > 0
-                        ? '<span class="badge warn">可领取</span>'
-                        : '<span class="badge off">无待领</span>')));
+                    : (isInactive
+                        ? '<span class="badge off">活动已结束</span>'
+                        : (isClaimable
+                            ? '<span class="badge warn">可领取</span>'
+                            : '<span class="badge off">无待领</span>'))));
+          const creditCell = (isInactive && !row.claimed)
+            ? '<span style="color:var(--dim)">—</span>'
+            : esc(row.credit_num != null ? row.credit_num : 0);
           const detail = [row.title, row.msg].filter(Boolean).join(' · ');
           return '<tr>'
             + '<td style="text-align:left" data-label="账号"><b>' + esc(name) + '</b> <span class="mono" style="font-size:11px;color:var(--dim)">' + esc(String(row.uid || '').slice(0, 8)) + '</span></td>'
             + '<td style="text-align:center" data-label="状态">' + badge + '</td>'
-            + '<td style="text-align:right" data-label="补偿积分">' + esc(row.credit_num != null ? row.credit_num : 0) + '</td>'
+            + '<td style="text-align:right" data-label="补偿积分">' + creditCell + '</td>'
             + '<td style="text-align:left" data-label="说明">' + esc(detail || '—') + '</td>'
             + '</tr>';
         }).join('')
       + '</tbody></table></div>';
     if(body) body.innerHTML = html;
+    if(claimBtn){
+      claimBtn.disabled = claimableCount === 0;
+      claimBtn.title = claimableCount > 0 ? '' : '当前没有可领取的补偿活动';
+    }
   }catch(e){
     if(body) body.innerHTML = '<div class="empty" style="color:var(--bad)">查询失败: ' + esc(e.message) + '</div>';
+    if(claimBtn){ claimBtn.disabled = true; claimBtn.title = '请先重新查询补偿状态'; }
   }finally{
     if(btn) btn.disabled = false;
   }
