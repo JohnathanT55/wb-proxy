@@ -322,6 +322,7 @@ def install_console_close_handler():
 # ---------------------------------------------------------------------------
 UPSTREAM = "https://www.workbuddy.ai"
 CHAT_PATH = "/v2/chat/completions"
+CHAT_CONSOLE_PATH = "/console/chat/completions"
 
 #: 媒体路由（生图 / 改图 / 生视频）。与 chat 并列的一层，鉴权走同一个 API Key 门，
 #: 但**不占** chat 的并发槽：一次生图要十几秒、一条视频要几十秒到几分钟。
@@ -13391,7 +13392,7 @@ def remote_config_headers(account, realm, ua=None):
     cfg = wb_accounts.get_realm_config(realm)
     headers = {
         "Accept": "application/json, text/plain, */*",
-        "User-Agent": ua or cfg["chat_ua"],
+        "User-Agent": ua or wb_identity.desktop_cli_ua(realm),
         "Origin": cfg["origin"],
         "Referer": cfg["origin"] + "/",
         "Authorization": "Bearer " + account.access_token,
@@ -13569,11 +13570,19 @@ def fetch_remote_product_config(realm):
         return None
     cfg = wb_accounts.get_realm_config(realm)
     url = cfg["chat_upstream"] + REMOTE_CONFIG_PATH
-    # The chat UA is the desktop identity the rest of the gateway uses; the
-    # plain app UA is the second try, for a build that answers only to it.
-    uas = [cfg["chat_ua"]]
-    if cfg.get("billing_ua") and cfg["billing_ua"] != cfg["chat_ua"]:
-        uas.append(cfg["billing_ua"])
+    # /v3/config enforces a 3-segment CLI UA gate (#502): always try desktop_cli_ua()
+    # first even when WB_UA_STYLE=desktop, then deduplicated fallbacks.
+    candidates = [wb_identity.desktop_cli_ua(realm)]
+    if realm == "intl":
+        app_ver = wb_identity.desktop_version(realm)
+        cli_ver = wb_identity._version("desktop_cli")
+        candidates.append("WorkBuddy/%s WorkBuddy AI/%s CLI/%s" % (app_ver, app_ver, cli_ver))
+    candidates.append(wb_identity.desktop_ua(realm))
+    candidates.append(wb_identity.billing_ua(realm))
+    uas = []
+    for candidate_ua in candidates:
+        if candidate_ua and candidate_ua not in uas:
+            uas.append(candidate_ua)
     last = None
     for ua in uas:
         headers = remote_config_headers(account, realm, ua)
@@ -14076,6 +14085,98 @@ SANITIZE_DSH_FILEREF_LOWER = "are paths the user explicitly referenced"
 SANITIZE_BRAND_RE = re.compile(r"DeepSeek[ \t]+Harness", re.IGNORECASE)
 SANITIZE_BRAND_REPLACEMENT = "DeepSeek"
 SANITIZE_BRAND_LOWER = "harness"
+# Upstream-injected assistant identity echo scrubber (#522): Hunyuan and similar
+# models sometimes parrot server-injected <model_identity> tags or vendor identity
+# declarations into assistant replies/reasoning; echoing them back causes loops.
+SANITIZE_MODEL_IDENTITY_TAG_RE = re.compile(
+    r"(?is)<model_identity\b[^>]*>.*?</model_identity>")
+SANITIZE_ASSISTANT_INJECTED_RE = re.compile(
+    r"(?im)^[ \t]*(?:"
+    r"我是(?:由)?(?:腾讯|Tencent|混元|Hunyuan|CodeBuddy|WorkBuddy)[^\n]*(?:研发|开发|训练|提供|打造|大模型|AI\s*助手|智能助手)[^\n]*"
+    r"|I am (?:an? )?(?:AI )?(?:assistant|model) (?:developed|created|trained|built|provided) by (?:Tencent|CodeBuddy|WorkBuddy)[^\n]*"
+    r")$")
+
+
+def sanitize_assistant_identity(text):
+    """Strip <model_identity> blocks and injected vendor identity lines from assistant history."""
+    if not isinstance(text, str) or not text:
+        return text
+    if ("model_identity" not in text.lower()
+            and "腾讯" not in text and "tencent" not in text.lower()
+            and "混元" not in text and "hunyuan" not in text.lower()
+            and "codebuddy" not in text.lower() and "workbuddy" not in text.lower()):
+        return text
+    cleaned = SANITIZE_MODEL_IDENTITY_TAG_RE.sub("", text)
+    cleaned = SANITIZE_ASSISTANT_INJECTED_RE.sub("", cleaned)
+    if cleaned != text:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def sanitize_assistant_content(content):
+    if isinstance(content, str):
+        return sanitize_assistant_identity(content)
+    if isinstance(content, list):
+        out = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                p = dict(part)
+                p["text"] = sanitize_assistant_identity(p["text"])
+                out.append(p)
+            else:
+                out.append(part)
+        return out
+    return content
+
+
+def relocate_system_to_first_user(body):
+    """Move system/developer text into the first user message (supports multimodal lists, #479)."""
+    if not isinstance(body, dict):
+        return body, False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return body, False
+    sys_parts = []
+    remaining = []
+    for m in msgs:
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() in ("system", "developer"):
+            content = m.get("content")
+            if isinstance(content, str):
+                if content.strip():
+                    sys_parts.append(content.strip())
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        t = part.get("text")
+                        if isinstance(t, str) and t.strip():
+                            sys_parts.append(t.strip())
+            continue
+        remaining.append(m)
+    sys_text = "\n\n".join(sys_parts).strip()
+    if not sys_text:
+        return body, False
+    user_idx = None
+    for idx, m in enumerate(remaining):
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
+            user_idx = idx
+            break
+    if user_idx is None:
+        return body, False
+    first_user = dict(remaining[user_idx])
+    content = first_user.get("content")
+    if isinstance(content, str):
+        first_user["content"] = (sys_text + "\n\n" + content) if content else sys_text
+    elif isinstance(content, list):
+        first_user["content"] = [{"type": "text", "text": sys_text}] + list(content)
+    elif content is None:
+        first_user["content"] = sys_text
+    else:
+        return body, False
+    new_msgs = list(remaining)
+    new_msgs[user_idx] = first_user
+    new_body = dict(body)
+    new_body["messages"] = new_msgs
+    return new_body, True
 # 指纹判定的字面量快路径（见 has_fingerprint）：原先对每段文本跑两个 (?i) 正则，
 # 4KB 输入实测 319µs，其中正则 137+188µs、几个 `in` 只占 9µs；64KB 文本要
 # 6.2ms，而 sanitize_messages 会给每个文本段都过一遍——build_upstream_body
@@ -14373,11 +14474,14 @@ def sanitize_messages(messages):
             # 仍是用户数据，不改写。
             identity = item.get("role") in ("system", "developer", "assistant")
             billing = item.get("role") in ("system", "developer")
+            is_assistant = (item.get("role") == "assistant")
             if "content" in item and not preserve_tool_result:
                 before = item.get("content")
                 item["content"] = sanitize_content(item["content"],
                                                    identity=identity,
                                                    billing=billing)
+                if is_assistant:
+                    item["content"] = sanitize_assistant_content(item["content"])
                 # 整条 system 文本或文本块数组可能只有计费归因头；清洗后为空
                 # 就直接丢掉，避免把空 system 消息发给上游（空文本段会 400 /
                 # 11151）。图片等非文本块不参与这个判定。
@@ -14398,11 +14502,15 @@ def sanitize_messages(messages):
                         and item["content"] in ("", [])):
                     continue
             if isinstance(item.get("reasoning_content"), str):
-                item["reasoning_content"] = sanitize_text(
+                cleaned_rc = sanitize_text(
                     item["reasoning_content"], identity=False, billing=False)
+                item["reasoning_content"] = (
+                    sanitize_assistant_identity(cleaned_rc) if is_assistant else cleaned_rc)
             if not preserve_request_contract_enabled() and isinstance(item.get("reasoning"), str):
-                item["reasoning"] = sanitize_text(
+                cleaned_r = sanitize_text(
                     item["reasoning"], identity=False, billing=False)
+                item["reasoning"] = (
+                    sanitize_assistant_identity(cleaned_r) if is_assistant else cleaned_r)
             if "tool_calls" in item:
                 item["tool_calls"] = sanitize_tool_calls(item["tool_calls"])
             out.append(item)
@@ -16965,7 +17073,7 @@ def dump_11_128_mode():
 
 
 def is_channel_rejection(status, detail):
-    """True for the upstream channel check that returns 400 / 11-128."""
+    """True for the upstream channel check that returns 400 / 11-128 / 11128."""
     if status is not None:
         try:
             if int(status) not in (400, 403):
@@ -16974,7 +17082,8 @@ def is_channel_rejection(status, detail):
             return False
     text = detail if isinstance(detail, str) else ""
     low = text.lower()
-    return "11-128" in low or "unapproved channel" in low
+    return ("11-128" in low or "11128" in low
+            or "unapproved channel" in low or "渠道校验" in text)
 
 
 def _dump_sha12(value):
@@ -18021,6 +18130,11 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # 当前这一轮已经占住、但还没交给调用方的账号名额。任何失败路径都要归还
     # （循环开头统一处理），成功路径把它绑到响应对象上后置空。
     slot_held = None
+    # Two-stage 11-128 channel-check rescue flags (scoped per request):
+    # Stage 1 moves system/developer text into the first user message (#479);
+    # Stage 2 falls back from /v2/chat/completions to /console/chat/completions.
+    system_relocated = False
+    console_fallback = False
     def pick_account():
         """按当前 exclude/busy 选一个账号，并占住它的在飞名额。
 
@@ -18102,7 +18216,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         last_uid = account.uid
         slot_held = account
         cfg = wb_accounts.get_realm_config(account.realm)
-        chat_url = account.chat_base_url() + CHAT_PATH
+        chat_path = CHAT_CONSOLE_PATH if console_fallback else CHAT_PATH
+        chat_url = account.chat_base_url() + chat_path
         # The cache key is account scoped, so it is rebuilt per candidate rather
         # than once up front. Opt-in only: measurement showed the upstream
         # caches prefixes without it (see prompt_cache_key_enabled).
@@ -18374,12 +18489,32 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 last_error = exc
                 continue
             if exc.code == 400:
-                # A 400 is passed through unchanged. `11158` (model not allowed
-                # for this user type) used to be recorded here for the model
-                # catalogue label; the tier map from `/v3/config` now drives
-                # both the scheduler and that label, so the request never gets
-                # this far for a gated model.
-                #
+                # Cache the error body before inspecting so outer handlers always
+                # receive an intact body if this 400 is re-raised.
+                raw_400 = getattr(exc, "wb_body", None)
+                if raw_400 is None:
+                    try:
+                        raw_400 = exc.read(4096)
+                    except Exception:
+                        raw_400 = b""
+                    exc.wb_body = raw_400
+                detail_400 = raw_400.decode("utf-8", "replace")
+                if is_channel_rejection(exc.code, detail_400):
+                    if not system_relocated:
+                        relocated_body, moved = relocate_system_to_first_user(upstream_body)
+                        if moved:
+                            upstream_body = relocated_body
+                            system_relocated = True
+                            tried.discard(account.uid)
+                            attempt -= 1
+                            log("upstream 400 (channel check 11-128) -> relocated system into first user message, retrying")
+                            continue
+                    if not console_fallback and chat_path == CHAT_PATH:
+                        console_fallback = True
+                        tried.discard(account.uid)
+                        attempt -= 1
+                        log("upstream 400 (channel check 11-128) -> retrying via %s" % CHAT_CONSOLE_PATH)
+                        continue
                 # `raise` skips the slot release after the loop, so hand the
                 # concurrency seat back first: without this the account stays
                 # "serving 1 request" forever and every later pick skips it

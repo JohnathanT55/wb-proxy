@@ -367,10 +367,10 @@ REALM_CONFIGS = {
         "billing_upstream": "https://www.workbuddy.ai",
         "origin": "https://www.workbuddy.ai",
         "domain": "www.workbuddy.ai",
-        # 5.8.4 实测（2026-10-16 抓包）：桌面端 UA 是三段式，末段是客户端内置
-        # CLI 的版本；取值与 wb_identity.DESKTOP_UA_INTL 保持同一来源。
-        "chat_ua": wb_identity.DESKTOP_UA_INTL,
-        "billing_ua": "WorkBuddy/%s" % wb_identity.DESKTOP_VERSION_INTL,
+        # 5.11.3 对齐：chat_ua 由 wb_identity.desktop_ua() 统一生成（默认单段，
+        # WB_UA_STYLE=cli 切回三段）；billing_ua 动态读取 wb_identity.billing_ua()。
+        "chat_ua": wb_identity.desktop_ua("intl"),
+        "billing_ua": wb_identity.billing_ua("intl"),
         "info_filename": "workbuddy-desktop-ai.info",
         "cache_dir_name": ".workbuddy-ai",
         "has_checkin": False,
@@ -383,10 +383,8 @@ REALM_CONFIGS = {
         "billing_upstream": "https://www.codebuddy.cn",
         "origin": "https://www.codebuddy.cn",
         "domain": "copilot.tencent.com",
-        # 国内版没有对应抓包，取值维持原样，但同样从 wb_identity 取，
-        # 免得两处各写一份（国际版 5.8.4 对齐时就漏改过 intl 那一份）。
-        "chat_ua": wb_identity.DESKTOP_UA_CN,
-        "billing_ua": "WorkBuddy/%s" % wb_identity.DESKTOP_VERSION_CN,
+        "chat_ua": wb_identity.desktop_ua("cn"),
+        "billing_ua": wb_identity.billing_ua("cn"),
         "info_filename": "workbuddy-desktop.info",
         "cache_dir_name": ".workbuddy",
         "has_checkin": True,
@@ -432,6 +430,11 @@ def api_key_id(token):
     if "." in text:
         text = text.split(".", 1)[0]
     return re.sub(r"[^A-Za-z0-9_-]", "", text)
+
+
+def is_credit_unit(unit):
+    """Only count dialogue credit packages ('credit'/'credits'/empty); exclude 'point' resource packs (#534/#535)."""
+    return str(unit or "").strip().lower() in ("", "credit", "credits")
 
 
 def is_api_key_token(token):
@@ -1483,7 +1486,7 @@ class Account(object):
             "X-API-Key": str(self.access_token or ""),
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": get_realm_config("cn")["chat_ua"],
+            "User-Agent": wb_identity.desktop_ua("cn"),
         }
         try:
             res = http_json(url, data=b"{}", method="POST", headers=headers,
@@ -2139,7 +2142,7 @@ class Account(object):
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/plain, */*",
                 "X-Requested-With": "XMLHttpRequest",
-                "User-Agent": cfg["billing_ua"],
+                "User-Agent": wb_identity.billing_ua(self.realm),
                 "Origin": cfg["origin"],
                 "Referer": cfg["origin"] + "/",
                 "Authorization": "Bearer " + self.access_token,
@@ -2293,7 +2296,7 @@ class Account(object):
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "X-Requested-With": "XMLHttpRequest",
-            "User-Agent": cfg["billing_ua"],
+            "User-Agent": wb_identity.billing_ua(self.realm),
             "Origin": cfg["origin"],
             "Referer": cfg["origin"] + "/",
             "X-Refresh-Token": self.refresh_token,
@@ -3408,6 +3411,7 @@ class Account(object):
             pass
 
         packages = []
+        non_credit_codes = set()
         seen_account_ids = set()
         for raw_acc in (free_accs + paid_accs):
             acc_id = raw_acc.get("AccountId")
@@ -3415,7 +3419,12 @@ class Account(object):
                 continue
             if acc_id:
                 seen_account_ids.add(acc_id)
-            packages.append(self._parse_package_account(raw_acc))
+            parsed = self._parse_package_account(raw_acc)
+            if not is_credit_unit(parsed.get("unit")):
+                if parsed.get("package_code"):
+                    non_credit_codes.add(parsed["package_code"])
+                continue
+            packages.append(parsed)
 
         tot_remain = sum(p["remain"] for p in packages)
         tot_used = sum(p["used"] for p in packages)
@@ -3424,12 +3433,19 @@ class Account(object):
         # 汇总口径：明细列表只是"上游还愿意返回的实例"，签到的 100 积分包用完就变成
         # status=3 并逐渐被上游回收，对这些实例求和会得到远小于真实累计的数字
         # （实测同一时刻：列表求和 900 / 500，官方 summary 累计 8863 / 8465）。
-        # resource-summary 的 Packages[] 才是累计值，拿得到就以它为准。
-        sum_size = sum(float(sp.get("CycleTotalCapacity") or 0) for sp in summary_pkgs)
-        sum_used = sum(float(sp.get("CycleUsedCapacity") or 0) for sp in summary_pkgs)
-        sum_remain = sum(float(sp.get("CycleRemainCapacity") or 0) for sp in summary_pkgs)
+        # resource-summary 的 Packages[] 才是累计值，拿得到就以它为准，但排除 point 等非对话积分包。
+        credit_summary_pkgs = [
+            sp for sp in summary_pkgs
+            if is_credit_unit(sp.get("CapacityUnit"))
+            and (sp.get("PackageCode") or "") not in non_credit_codes
+        ]
+        sum_size = sum(float(sp.get("CycleTotalCapacity") or 0) for sp in credit_summary_pkgs)
+        sum_used = sum(float(sp.get("CycleUsedCapacity") or 0) for sp in credit_summary_pkgs)
+        sum_remain = sum(float(sp.get("CycleRemainCapacity") or 0) for sp in credit_summary_pkgs)
         if sum_size > 0:
             tot_size, tot_used, tot_remain = sum_size, sum_used, sum_remain
+        elif summary_pkgs and not credit_summary_pkgs and not packages:
+            tot_size, tot_used, tot_remain = 0.0, 0.0, 0.0
 
         tot_remain = round(tot_remain, 2)
         tot_used = round(tot_used, 2)
@@ -3514,7 +3530,10 @@ class Account(object):
         accounts = data.get("Accounts") or []
         packages = []
         for a in accounts:
-            packages.append(self._parse_package_account(a))
+            parsed = self._parse_package_account(a)
+            if not is_credit_unit(parsed.get("unit")):
+                continue
+            packages.append(parsed)
 
         tot_remain = round(sum(p["remain"] for p in packages), 2)
         tot_used = round(sum(p["used"] for p in packages), 2)
@@ -5565,7 +5584,7 @@ class AccountPool(object):
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "X-Requested-With": "XMLHttpRequest",
-            "User-Agent": cfg["billing_ua"],
+            "User-Agent": wb_identity.billing_ua(realm),
             "Origin": cfg["origin"],
             "Referer": cfg["origin"] + "/",
         }
@@ -5600,7 +5619,7 @@ class AccountPool(object):
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "X-Requested-With": "XMLHttpRequest",
-            "User-Agent": cfg["billing_ua"],
+            "User-Agent": wb_identity.billing_ua(realm),
             "Origin": cfg["origin"],
             "Referer": cfg["origin"] + "/",
         }

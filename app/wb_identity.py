@@ -67,24 +67,14 @@ import uuid
 
 import wb_settings
 
-# 5.9.4 实测（本机国际版桌面客户端 5.9.4 的日志/解包）: 对话请求的版本号与 UA。
-# UA 末段 CLI/2.165.0 是客户端内置 CLI 的版本（cli/package.json），不是桌面端
-# 自己的版本。客户端日志原样记录：
-#   user-agent: WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0
-DESKTOP_VERSION_INTL = "5.9.4"
-# 对话请求由客户端内置 CLI 子进程发出，该进程带 CLIENT_INFO_IDE_TYPE=WorkBuddy
-# （sidecar-manager.js 硬编码），buildUserAgent 里 platform 段取它、application
-# 段取 product.json 的 applicationName（国际版为 workbuddy-ai），所以首段是大写
-# WorkBuddy、次段是小写 workbuddy-ai。
-# 注意 Electron 主进程自己发的旁路请求（msg-center / conversations）UA 是
-# workbuddy-ai/... workbuddy-ai/...，两者不是同一条链路，别照抄错。
-DESKTOP_UA_INTL = "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
-# 国内版桌面端：2026-10-18 两区桌面端实跑（Go 版抓包记录）为 5.8.3、
-# 内置 CLI 2.161.0；第二段按国内版是 WorkBuddy（国际版是 workbuddy-ai）。
-# 本机只装了国际版 5.9.4，CN 的 5.9.4 版本号未能本地复核，沿用旧值。
-DESKTOP_VERSION_CN = "5.8.3"
-DESKTOP_UA_CN = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"
+# 5.11.3 对齐（2026-12）：桌面端默认改为单段式 UA（CN `WorkBuddy/5.11.3`、
+# 国际版 `WorkBuddy AI/5.11.3`），可用环境变量 WB_UA_STYLE=cli 切回三段式。
+# `/v3/config` 目录端点有 UA 门禁，始终使用 desktop_cli_ua() 发送三段式 CLI UA。
+DESKTOP_VERSION_INTL = "5.11.3"
+DESKTOP_VERSION_CN = "5.11.3"
 DESKTOP_CLI_CN = "2.161.0"
+UA_STYLE_DESKTOP = "desktop"
+UA_STYLE_CLI = "cli"
 
 #: 官方 CodeBuddy CLI 的版本号：npm 包 @tencent-ai/codebuddy-code 的 package
 #: version。product.json 没有覆盖 platformVersion / productVersion，所以
@@ -237,7 +227,16 @@ def desktop_version(realm):
     return _version("desktop_cn" if realm == "cn" else "desktop_intl")
 
 
-def desktop_ua(realm):
+def ua_style():
+    """Outbound desktop UA style: 'desktop' (default single-segment) or 'cli' (3-segment)."""
+    env = str(os.environ.get("WB_UA_STYLE") or "").strip().lower()
+    if env == UA_STYLE_CLI:
+        return UA_STYLE_CLI
+    return UA_STYLE_DESKTOP
+
+
+def desktop_cli_ua(realm):
+    """Always return the 3-segment CLI UA (required by /v3/config UA gate)."""
     app = desktop_version(realm)
     if realm == "cn" and "desktop_cli" not in _VERSION_OVERRIDES:
         cli = DESKTOP_CLI_CN
@@ -245,6 +244,23 @@ def desktop_ua(realm):
         cli = _version("desktop_cli")
     product = "WorkBuddy" if realm == "cn" else "workbuddy-ai"
     return "WorkBuddy/%s %s/%s CLI/%s" % (app, product, app, cli)
+
+
+def desktop_ua(realm):
+    if ua_style() == UA_STYLE_CLI:
+        return desktop_cli_ua(realm)
+    app = desktop_version(realm)
+    platform_name = "WorkBuddy" if realm == "cn" else "WorkBuddy AI"
+    return "%s/%s" % (platform_name, app)
+
+
+def billing_ua(realm="cn"):
+    """Single-segment billing/auth UA synced with identity_versions overrides."""
+    return "WorkBuddy/%s" % desktop_version(realm)
+
+
+DESKTOP_UA_INTL = desktop_ua("intl")
+DESKTOP_UA_CN = desktop_ua("cn")
 
 
 def vscode_product_version():
