@@ -84,8 +84,11 @@ import wb_pool_media
 import wb_pool_scope
 import wb_pool_text
 import wb_pricing
+import wb_region
+import wb_usage_gov
 import wb_usage_io
 import wb_settings
+import wb_tap
 import wb_webprompts
 import wb_tiers
 import wb_upstream_pool
@@ -1736,12 +1739,25 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     if proxy_exit:
         row["proxy_exit"] = proxy_exit
     acc = POOL.get(account) if (account and POOL) else None
+    if isinstance(realm, (tuple, list, set, frozenset)):
+        realm = None
     row["realm"] = realm or (acc.realm if acc else CURRENT_REALM)
     # The refresher visits one account per tick, so on a large pool the cached
     # balance can be hours old; subtract this request's real cost at once so
     # reserve_credits keeps working between refreshes (#442).
     if acc and fields.get("credit"):
         acc.consume_credit(fields["credit"])
+    if (POOL is not None and kind == "chat" and outcome == "completed"
+            and not usage_missing and account):
+        try:
+            POOL.cost_ledger.record(
+                account,
+                model,
+                fields.get("credit") or 0.0,
+                total_tokens=fields.get("total_tokens") or 0,
+            )
+        except Exception:
+            pass
     # Always written, even when the caller presented no key. The empty value is
     # what separates "ran without a key" from rows written before the field
     # existed; the dashboard reports those as two different buckets, and a
@@ -1814,24 +1830,73 @@ def record_upstream_usage(upstream, requested_model, usage, **kwargs):
     record_usage(billed_model, usage, requested_model=requested_model, **kwargs)
 
 
-def _persist_usage(row, fail_label):
-    """Append one usage row as a JSONL line.
+_usage_write_count = 0
+_usage_write_count_lock = threading.Lock()
+_usage_rotate_bg_lock = threading.Lock()
+_usage_rotate_running = False
+_USAGE_ROTATE_CHECK_EVERY = 500
 
-    usage-summary.json used to be rewritten on every single request - a full
-    json.dumps of the running totals, a uniquely named temp file and an
-    os.replace, plus the deep copy that fed it. Nothing in the tree ever
-    loads that file (every aggregate re-reads usage.jsonl), so the work was
-    pure overhead on the request path. One append per request now.
+
+def _maybe_spawn_usage_rotation():
+    global _usage_rotate_running
+    with _usage_rotate_bg_lock:
+        if _usage_rotate_running:
+            return
+        _usage_rotate_running = True
+
+    def _worker():
+        global _usage_rotate_running
+        try:
+            max_mb = wb_settings.usage_rotate_max_mb(ACCOUNTS_DIR)
+            max_days = wb_settings.usage_rotate_max_days(ACCOUNTS_DIR)
+            keep_days = wb_settings.usage_archive_keep_days(ACCOUNTS_DIR)
+            if wb_usage_gov.should_rotate(USAGE_LOG, max_mb=max_mb, max_days=max_days):
+                res = wb_usage_gov.rotate_usage_log(
+                    USAGE_DIR, max_mb=max_mb, max_days=max_days, keep_days=keep_days,
+                )
+                if isinstance(res, dict) and res.get("rotated"):
+                    log("usage log rotated: %s (%s bytes, cleaned %s)" % (
+                        res.get("archive_name") or "", res.get("bytes") or 0,
+                        res.get("cleaned") or 0))
+        except Exception as exc:
+            log("usage log background rotation failed: %s" % exc)
+        finally:
+            with _usage_rotate_bg_lock:
+                _usage_rotate_running = False
+
+    threading.Thread(target=_worker, daemon=True, name="usage-rotate").start()
+
+
+def _persist_usage(row, fail_label):
+    """Append one usage row as a JSONL line through `wb_usage_io.append_line`.
+
+    Coordinates via `wb_usage_io.usage_lock` so active writes and log rotations
+    never race or drop lines, and performs a lightweight periodic rotation
+    check every 500 writes.
     """
+    global _usage_write_count
     try:
         os.makedirs(USAGE_DIR, exist_ok=True)
-        with open(USAGE_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        written = wb_usage_io.append_line(
+            USAGE_LOG,
+            json.dumps(row, ensure_ascii=False),
+            error_hook=lambda msg: log("%s: %s" % (fail_label, msg)),
+        )
+        if not written:
+            return
         # The daily guard is evaluated on the next request. Let its cached fold
         # observe this row immediately instead of handing the same account a
         # request for up to _STATS_TTL seconds after it crossed the limit.
         with _daily_usage_lock:
             _daily_usage["at"] = 0.0
+        with _usage_write_count_lock:
+            _usage_write_count += 1
+            due = (_usage_write_count % _USAGE_ROTATE_CHECK_EVERY) == 0
+        if due:
+            max_mb = wb_settings.usage_rotate_max_mb(ACCOUNTS_DIR)
+            max_days = wb_settings.usage_rotate_max_days(ACCOUNTS_DIR)
+            if wb_usage_gov.should_rotate(USAGE_LOG, max_mb=max_mb, max_days=max_days):
+                _maybe_spawn_usage_rotation()
     except Exception as exc:
         log("%s: %s" % (fail_label, exc))
 
@@ -1901,6 +1966,8 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
     row.update(fields)
     if fp:
         row.update(fp)
+    if isinstance(realm, (tuple, list, set, frozenset)):
+        realm = None
     if realm:
         row["realm"] = realm
     if account:
@@ -2031,7 +2098,7 @@ def _perf_stats_uncached(sample=5000, realm=None, since=None, until=None):
     # be shown as separate rows.
     ma_buckets = {}
     # 只读日志末尾 sample 行：原先 readlines() 会把整个日志读成字符串列表
-    rows = [raw.decode("utf-8", "replace") for raw in _tail_lines(USAGE_LOG, sample)]
+    rows = [raw.decode("utf-8", "replace") for raw in _tail_lines_with_archives(sample)]
     # The tail read stops at `sample` lines, so a window wider than the sample
     # is only described by its newest requests. Both facts are reported so the
     # matrix can say the latency columns cover a partial slice instead of
@@ -2657,11 +2724,12 @@ def _log_complete_frontier(path=None):
 def _perf_rebuild(key, sample, realm, since, until):
     """冷启动 / 位置校验不过：从日志尾部的 sample 行重建环形状态。"""
     state = {"sample": sample, "realm": realm, "since": since, "until": until,
-             "key": None, "offset": 0, "tail": b"", "ring": deque(),
+             "key": None, "offset": 0, "tail": b"", "archive_sig": (),
+             "ring": deque(),
              "n_at": 0, "pending": False, "pending_raw": None,
              "agg": _perf_new_agg(), "at": 0.0,
              "dirty": True, "payload": None}
-    raw_lines = _tail_lines(USAGE_LOG, sample)
+    raw_lines = _tail_lines_with_archives(sample)
     frontier = _log_complete_frontier()
     try:
         size = os.path.getsize(USAGE_LOG)
@@ -2691,6 +2759,7 @@ def _perf_rebuild(key, sample, realm, since, until):
             state["pending"] = True
     state["key"] = _usage_log_key()
     state["tail"] = _log_tail_signature(frontier)
+    state["archive_sig"] = wb_usage_gov.archive_signature(USAGE_DIR)
     state["at"] = time.time()
     _perf_state[key] = state
     return state
@@ -2712,7 +2781,9 @@ def _perf_stats_incremental(key, sample, realm, since, until):
     try:
         state = _perf_state.get(key)
         log_key = _usage_log_key()
-        if state is None or not _log_resume_ok(state, log_key):
+        archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
+        if (state is None or not _log_resume_ok(state, log_key)
+                or state.get("archive_sig") != archive_sig):
             # 没有状态，或日志被截断/换掉/同尺寸重写（P:2525-2540 那套位置
             # 校验）：从尾部样本重建。
             state = _perf_rebuild(key, sample, realm, since, until)
@@ -2768,7 +2839,7 @@ _daily_usage = {"day": "", "totals": None, "credits": None, "models": None,
                 # the cached offset was taken against, plus the 64 bytes just
                 # before it. Without these a rewritten-then-regrown log (log
                 # rotation with copytruncate) looked like a plain append.
-                "key": None, "tail": None}
+                "key": None, "tail": None, "archive_sig": ()}
 _daily_usage_lock = threading.Lock()
 
 
@@ -2787,6 +2858,32 @@ def _daily_state_copy(source):
         # 两种折叠方式，多这一项不增加任何 I/O。
         "keytokens": dict(source.get("keytokens") or {}),
     }
+
+
+def _fold_daily_row(row, state, midnight):
+    if (row.get("at") or 0) < midnight:
+        return
+    # Same rule as the analytics scan: a client cancellation is not a
+    # consumed request, and its token counts are incomplete.
+    if row_outcome(row) == "client_aborted":
+        return
+    tokens = row.get("total_tokens") or 0
+    # key 维度累加必须先于 uid 判空：400 失败行没有 account 字段
+    # （全库仅 24.3% 的失败行带账号），但它一定有 key。
+    kid = row.get("key")
+    if kid:
+        state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
+    uid = row.get("account")
+    if not uid:
+        return
+    state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
+    credit = row.get("credit") or 0
+    if credit:
+        state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
+    mid = row.get("model")
+    if mid:
+        per = state["models"].setdefault(uid, {})
+        per[mid] = per.get(mid, 0) + tokens
 
 
 def _scan_daily_usage(offset, state):
@@ -2814,29 +2911,7 @@ def _scan_daily_usage(offset, state):
                 row = json.loads(line)
             except Exception:
                 continue
-            if (row.get("at") or 0) < midnight:
-                continue
-            # Same rule as the analytics scan: a client cancellation is not a
-            # consumed request, and its token counts are incomplete.
-            if row_outcome(row) == "client_aborted":
-                continue
-            tokens = row.get("total_tokens") or 0
-            # key 维度累加必须先于 uid 判空：400 失败行没有 account 字段
-            # （全库仅 24.3% 的失败行带账号），但它一定有 key。
-            kid = row.get("key")
-            if kid:
-                state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
-            uid = row.get("account")
-            if not uid:
-                continue
-            state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
-            credit = row.get("credit") or 0
-            if credit:
-                state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
-            mid = row.get("model")
-            if mid:
-                per = state["models"].setdefault(uid, {})
-                per[mid] = per.get(mid, 0) + tokens
+            _fold_daily_row(row, state, midnight)
     return state, offset
 
 
@@ -2863,30 +2938,42 @@ def daily_usage_stats(ttl=None):
             state = {"tokens": {}, "credits": {}, "models": {}, "keytokens": {}}
         offset = int(c["offset"] or 0)
         log_key = _usage_log_key(USAGE_LOG)
-        # Resume the cached fold only when the bytes it counted are provably
-        # still there. `offset > size` alone misses the case that actually
-        # bites: log rotation with `copytruncate` empties the file in place
-        # (same inode) and it then grows past the old offset, so the size test
-        # passes while the bytes underneath were replaced. The daily counters
-        # would then keep yesterday's numbers *and* silently skip every row in
-        # the first `offset` bytes of today's file - which parks accounts on
-        # the daily guard while the panel shows a total that never happened.
-        # `_log_offset_holds` covers size/device/inode and
-        # `_log_tail_signature` re-reads the seam, which is what tells an
-        # append apart from a rewrite. Same rule, same two helpers, as the
-        # perf/aggregate/recent folds above.
-        if offset and not (c.get("key") is not None
-                           and c.get("tail") is not None
-                           and _log_offset_holds(c["key"], log_key, offset)
-                           and _log_tail_signature(offset, USAGE_LOG) == c["tail"]):
+        archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
+        offset_valid = (
+            c.get("key") is not None
+            and c.get("tail") is not None
+            and _log_offset_holds(c["key"], log_key, offset)
+            and _log_tail_signature(offset, USAGE_LOG) == c["tail"]
+        ) if offset > 0 else True
+        # Reset when the day changes, archive set changes, or active log prefix
+        # is no longer provably intact; never re-fold archives when resuming an
+        # already-folded state at offset == 0 right after intraday rotation.
+        need_reset = (
+            c.get("totals") is None
+            or c.get("day") != day
+            or c.get("archive_sig", ()) != archive_sig
+            or not offset_valid
+        )
+        if need_reset:
             state = {"tokens": {}, "credits": {}, "models": {}, "keytokens": {}}
-            offset = 0
+            if not (c.get("day") != day and c.get("totals") is not None
+                    and c.get("archive_sig", ()) == archive_sig
+                    and offset_valid):
+                offset = 0
+            midnight = _local_midnight()
+            for seg in wb_usage_gov.list_archive_segments(USAGE_DIR, since=midnight):
+                _scan_usage_binary_path(
+                    seg, lambda row: _fold_daily_row(row, state, midnight))
         try:
-            state, offset = _scan_daily_usage(offset, state)
+            if os.path.exists(USAGE_LOG):
+                state, offset = _scan_daily_usage(offset, state)
+            else:
+                offset = 0
         except Exception as exc:
             log("daily token scan failed: %s" % exc)
             _daily_usage.update({"day": day, "totals": None, "offset": 0,
-                                 "key": None, "tail": None, "at": time.time()})
+                                 "key": None, "tail": None, "archive_sig": (),
+                                 "at": time.time()})
             return None
         # Record the position we consumed *and* the seam behind it, so the next
         # call can prove this prefix still holds the same bytes.
@@ -2897,6 +2984,7 @@ def daily_usage_stats(ttl=None):
                              "offset": offset,
                              "key": _usage_log_key(USAGE_LOG),
                              "tail": _log_tail_signature(offset, USAGE_LOG),
+                             "archive_sig": archive_sig,
                              "at": time.time()})
         return _daily_state_copy(_daily_usage)
 
@@ -3143,7 +3231,7 @@ _remaining_state = {
     "events": [],          # 事件列表，src 标来源（file / log）
     "keys": set(),         # (账号, 模型, 重置时刻) 去重
     "usage": {},           # (uid, model) -> _pair_buffer() 的 {at,cum,head,base}
-    "log": {"offset": 0, "key": None, "tail": b""},      # usage.jsonl 的续读位
+    "log": {"offset": 0, "key": None, "tail": b"", "archive_sig": ()},      # usage.jsonl 的续读位
     "file": {"offset": 0, "key": None, "tail": b""},     # limit-events.jsonl 的
     # 内存字段（不进 checkpoint，schema 不动）：事件表当前覆盖到哪个本地日，
     # 跨天归档的触发依据。重启后为空 -> 第一次构建按「刚过去的那天」试归档
@@ -3531,35 +3619,45 @@ def _remaining_refresh(state):
     cost here that grows with the log (a few MB a day), so restarting should
     not pay it again. Missing or stale -> fold from zero, as before.
     """
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
     if state["log"].get("key") is None:
-        _usage_cache_adopt_remaining(state, _usage_log_key())
+        _usage_cache_adopt_remaining(state, _usage_log_key(), archive_sig)
     for source, path in (("log", USAGE_LOG), ("file", LIMIT_EVENTS_FILE)):
         slot = state[source]
         log_key = _usage_log_key(path)
-        if not _log_resume_ok(slot, log_key, path):
-            # 文件被换掉/截短：这个来源的贡献全部作废，从零重折。
-            # 只有「续读失败」才是线索（copytruncate 式轮转、或有人在服务
-            # 运行时改/换过日志）；冷启动时 slot["key"] 本来就是 None，那不是
-            # 事故，报了只会把真正的信号淹掉。
+        sig_mismatch = (source == "log" and slot.get("archive_sig", ()) != archive_sig)
+        if not _log_resume_ok(slot, log_key, path) or sig_mismatch:
             folded_before = (slot.get("key") not in (None, (0, 0, 0))
-                             and (slot.get("offset") or 0) > 0)
+                             and ((slot.get("offset") or 0) > 0 or bool(slot.get("archive_sig"))))
             if folded_before:
                 log("remaining usage fold reset (%s, %s): log replaced or truncated, "
                     "folding from zero" % (source, path), level="WARN", tag="usage")
             state[source] = {"offset": 0, "key": log_key, "tail": b""}
             if source == "log":
+                state[source]["archive_sig"] = ()
                 state["usage"].clear()
             _drop_events(state, source)
         fold = (lambda row: _fold_remaining(row, state)) if source == "log" \
             else (lambda row: _merge_event(state, row, "file"))
+        if source == "log" and state[source]["offset"] == 0 and not state[source].get("archive_sig"):
+            since_24h = time.time() - _REMAINING_KEEP_SECONDS
+            arch_err = _scan_archive_segments(
+                wb_usage_gov.list_archive_segments(USAGE_DIR, since=since_24h),
+                fold,
+            )
+            if arch_err is not None:
+                log("remaining usage archive fold failed: %s" % arch_err)
         offset, error = _scan_usage_from(state[source]["offset"], fold, path=path)
         if error is None:
             state[source]["offset"] = offset
             state[source]["tail"] = _log_tail_signature(offset, path)
+            if source == "log":
+                state[source]["archive_sig"] = archive_sig
         else:
             log("remaining usage fold failed (%s): %s" % (source, error))
             state[source] = {"offset": 0, "key": log_key, "tail": b""}
             if source == "log":
+                state[source]["archive_sig"] = ()
                 state["usage"].clear()
             _drop_events(state, source)
 
@@ -4873,6 +4971,50 @@ def _realm_fold_reproducible(disk):
     return pool == disk
 
 
+def _scan_usage_binary_path(path, fold, skip=None, skip_raw=None):
+    """Scan a `.jsonl` or `.jsonl.gz` file from offset 0 through `fold(row)`."""
+    is_gz = str(path).lower().endswith(".gz")
+    try:
+        with wb_usage_gov.open_usage_binary(path) as fh:
+            for raw in fh:
+                if not raw:
+                    continue
+                if not is_gz and not raw.endswith(b"\n"):
+                    break
+                if skip_raw is not None and skip_raw(raw):
+                    continue
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
+                    return exc
+                if not line:
+                    continue
+                if skip is not None and skip(line):
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                try:
+                    fold(row)
+                except Exception as exc:
+                    return exc
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        return exc
+    return None
+
+
+def _scan_archive_segments(segments, fold, skip=None, skip_raw=None):
+    """Fold retained `.jsonl.gz` segments in order, returning first error or None."""
+    for seg in segments:
+        err = _scan_usage_binary_path(seg, fold, skip=skip, skip_raw=skip_raw)
+        if err is not None:
+            return err
+    return None
+
+
 def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None):
     """Fold every row past `offset` into `fold(row)`; returns (offset, error).
 
@@ -5273,50 +5415,33 @@ _usage_snap_state_lock = threading.Lock()
 
 
 def _usage_snap_state_advance(r, pricing_on):
-    """（不折叠）取/建状态、采纳 checkpoint、判废归零、记身份指纹。
-
-    调用方必须已持有 _usage_snap_state_lock。返回本次扫描取到的价表代次
-    （_pricing_inputs 的元组）：调用方把它传给折叠当行级记忆的代次，与记进
-    状态指纹的是同一份，两处不会看到两份价表。
-
-    状态指纹是「折叠行真正用到的价」记录（T15，见「用到的价」状态指纹一节）：
-    折叠时逐行更新（state["pricing"]），扫描成功后把时间线投影摘要刷成当前
-    参数下的值（_pricing_record_close）——下一次判废拿它跟「当前价表按同一组
-    参数算出来的投影」比（_pricing_used_unchanged）。
-
-    状态是否「冷」（这次要付一次全量重折）看折过的位置：state["offset"] > 0
-    表示有可续折的数据；0 表示折叠要从文件头开始——状态刚建、刚被价表 /
-    realm / 日志判废、或 checkpoint 采纳失败。判定只看已折位置与三份指纹，
-    一行都不折，所以窗口路径拿它分流是纯加速：重折之后两边给出的字节完全
-    一致（见 _usage_snap_state_cold）。
-
-    采纳/判废只有这一段定义：_usage_snap_state_ready（all-time 折叠）与
-    窗口路径的冷热判定共用它，两边的规则因此不会漂移。
-    """
     state = _usage_snap_state.get(r)
     if state is None:
         state = _usage_snap_state[r] = {"snap": None, "offset": 0, "key": None,
                                         "pricing": None, "realm": None,
-                                        "tail": b"", "days": {}, "days_floor": None,
+                                        "tail": b"", "archive_sig": (),
+                                        "days": {}, "days_floor": None,
                                         "hours_floor_at": None,
                                         "hits": [], "hits_overflow": False}
     pricing = _pricing_inputs(pricing_on)
     realm = _realm_inputs()
     log_key = _usage_log_key()
-    # 重折时状态指纹从这份空记录重新长起；总开关关着 / 价表读不出来时
-    # 记 None（折叠没读任何价，判定侧只认「记录也是 None」这一种一致）。
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
     fresh = _pricing_record_new() if (pricing is not None
                                       and pricing[0]) else None
     if state["snap"] is None:
-        # 全新状态（进程刚起来）：先问 checkpoint，问不到才从零折起。
-        if not _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm):
+        if not _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm,
+                                           archive_sig=archive_sig):
             state.update({"snap": _empty_stats(), "offset": 0, "tail": b"",
+                          "archive_sig": (),
                           "days": {}, "days_floor": None, "hours_floor_at": None,
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm
+            or state.get("archive_sig", ()) != archive_sig
             or not _log_resume_ok(state, log_key)):
         state.update({"snap": _empty_stats(), "offset": 0, "tail": b"",
+                      "archive_sig": (),
                       "days": {}, "days_floor": None, "hours_floor_at": None,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
     state.update({"realm": realm, "key": log_key})
@@ -5324,49 +5449,35 @@ def _usage_snap_state_advance(r, pricing_on):
 
 
 def _usage_snap_state_cold(r, pricing_on):
-    """窗口请求现在会不会付一次全量重折？True = 会（窗口改走冷扫描）。
-
-    调用方必须已持有 _usage_snap_state_lock。判定就是 all-time 折叠的前半段
-    （_usage_snap_state_advance），不折任何行；为真时窗口半改走按日/按小时
-    分组的冷扫描（_scan_usage_snapshot_window_days / _hours，~1s 量级），
-    重折留给 all-time 视图（_usage_alltime_snapshot）与预热器。
-
-    这条路不写折叠结果，也不改「重折该不该发生」：状态里 offset 仍是 0，
-    下一个 all-time 请求照样从文件头折到文件尾——窗口请求不会把状态冻在
-    冷态。重折发生之后，走不走这条路给出的字节完全相同（冷扫描与日桶/小时
-    桶之和本就是同一批行、同一个求和口径，见两个冷路径函数的 docstring）。
-    """
     _usage_snap_state_advance(r, pricing_on)
-    return _usage_snap_state[r]["offset"] <= 0
+    st = _usage_snap_state[r]
+    return st["offset"] <= 0 and not st.get("archive_sig")
 
 
 def _usage_snap_state_ready(r, pricing_on):
-    """把 `r` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
-
-    调用方必须已持有 _usage_snap_state_lock。日桶与 all-time 折叠共用这一次
-    扫描（见 _fold_usage_snapshot 的 also），所以窗口半与 all-time 半描述的
-    永远是同一段字节——这正是旧实现用 stop_at 想保证的事。
-
-    采纳 checkpoint 与判废归零在 _usage_snap_state_advance 里（窗口路径的
-    冷热判定也用那一段，见 _usage_snap_state_cold），这里只管折到文件尾。
-    """
     pricing = _usage_snap_state_advance(r, pricing_on)
     state = _usage_snap_state[r]
     priced = state["pricing"]
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
 
     def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那个小时的小时桶。
-        # 过滤与算价在 _fold_usage_snapshot 里只做一次。
         day = _usage_day_bucket(state, row, r, _day_snapshot_bucket)
         hour = None if day is None else _usage_hour_bucket(state, row, day)
         extras = () if day is None else ((day,) if hour is None else (day, hour))
         _fold_usage_snapshot(row, state["snap"], r, None, None, pricing_on,
                              also=extras, pricing=pricing, priced=priced)
 
+    arch_err = None
+    if state["offset"] == 0 and not state.get("archive_sig"):
+        arch_err = _scan_archive_segments(
+            wb_usage_gov.list_archive_segments(USAGE_DIR), fold)
+    if arch_err is not None:
+        return state, state["offset"], arch_err
     offset, error = _scan_usage_from(state["offset"], fold)
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
+        state["archive_sig"] = archive_sig
         _pricing_record_close(priced, pricing)
     return state, offset, error
 
@@ -5425,14 +5536,17 @@ def _scan_usage_snapshot_window(r, since, until, pricing_on=None):
     """
     pricing = _pricing_inputs(pricing_on)
     snap = _empty_stats()
-    _, error = _scan_usage_from(
-        0,
-        lambda row: _fold_usage_snapshot(row, snap, r, since, until, pricing_on,
-                                         pricing=pricing),
-        skip=lambda line: _line_outside_window(line, since or None,
-                                                 until or None),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+    def fold(row):
+        return _fold_usage_snapshot(row, snap, r, since, until, pricing_on,
+                                    pricing=pricing)
+    skip_fn = lambda line: _line_outside_window(line, since or None, until or None)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since or None, until or None)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since or None),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     return snap
@@ -5700,6 +5814,37 @@ def _tail_lines(path, max_lines, chunk=256 * 1024):
     return lines
 
 
+def _tail_lines_with_archives(max_lines):
+    """Return up to `max_lines` latest non-empty lines, backfilling from archives."""
+    lines = _tail_lines(USAGE_LOG, max_lines)
+    if len(lines) >= max_lines:
+        return lines
+    needed = max_lines - len(lines)
+    older_chunks = []
+    for seg in reversed(wb_usage_gov.list_archive_segments(USAGE_DIR)):
+        if needed <= 0:
+            break
+        seg_lines = []
+        try:
+            with wb_usage_gov.open_usage_binary(seg) as fh:
+                for raw in fh:
+                    if raw and not raw.isspace():
+                        seg_lines.append(raw.rstrip(b"\r\n"))
+        except Exception:
+            continue
+        if seg_lines:
+            take = seg_lines[-needed:]
+            older_chunks.append(take)
+            needed -= len(take)
+    if not older_chunks:
+        return lines
+    combined = []
+    for chunk in reversed(older_chunks):
+        combined.extend(chunk)
+    combined.extend(lines)
+    return combined[-max_lines:]
+
+
 _count_cache = {}
 _count_lock = threading.Lock()
 # The count only feeds the "N records" label. The poll interval is 5s, so a
@@ -5715,7 +5860,8 @@ _COUNT_TTL = float(os.environ.get("WB_COUNT_TTL", 30))
 # ——一次扫描同时维护总数与每个 realm 的计数，任何 realm 的查询都复用同一
 # 条进度，不再各自全量扫一遍。
 _count_state_lock = threading.Lock()
-_count_state = {"offset": 0, "key": None, "tail": b"", "n": 0, "n_realm": {}}
+_count_state = {"offset": 0, "key": None, "tail": b"", "archive_sig": (),
+                "n": 0, "n_realm": {}}
 
 
 _series_cache = {}
@@ -5941,57 +6087,62 @@ def _usage_timeseries_scan(realm, lo, hi, step):
     # 逐条一致（键唯一，堆的替换规则与稳定排序的取舍等价）。
     credits = []
     credit_seq = 0
+    def _fold_ts_line(line):
+        nonlocal credit_seq
+        line = line.strip()
+        if not line:
+            return
+        if _line_outside_window(line, lo, hi):
+            return
+        try:
+            row = json.loads(line)
+        except Exception:
+            return
+        if realm and not row_matches_realm(row, realm):
+            return
+        at = row.get("at") or 0
+        if at < lo or at > hi:
+            return
+        key = int((at - origin) // step)
+        bucket = buckets.setdefault(key, {
+            "at": origin + key * step, "requests": 0, "errors": 0,
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "reasoning_tokens": 0, "cached_tokens": 0,
+            "total_tokens": 0, "credit": 0.0,
+        })
+        outcome = row_outcome(row)
+        if outcome == "completed":
+            bucket["requests"] += 1
+            for field in ("prompt_tokens", "completion_tokens",
+                          "reasoning_tokens", "cached_tokens",
+                          "total_tokens"):
+                bucket[field] += (row.get(field) or 0)
+        else:
+            bucket["errors"] += 1
+        credit = row.get("credit") or 0
+        if outcome != "client_aborted":
+            bucket["credit"] += credit
+        if credit > 0:
+            seq = -credit_seq
+            credit_seq += 1
+            if len(credits) < _SERIES_CREDITS_KEEP:
+                heapq.heappush(credits,
+                               (at, seq, _series_credit_entry(at, row)))
+            elif (at, seq) > (credits[0][0], credits[0][1]):
+                heapq.heapreplace(credits,
+                                  (at, seq, _series_credit_entry(at, row)))
+
+    try:
+        for seg in wb_usage_gov.list_archive_segments(USAGE_DIR, since=lo):
+            with wb_usage_gov.open_usage_binary(seg) as fh:
+                for raw in fh:
+                    _fold_ts_line(raw.decode("utf-8", "replace"))
+    except Exception as exc:
+        log("usage timeseries archive read failed: %s" % exc)
     try:
         with open(USAGE_LOG, encoding="utf-8") as fh:
             for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                # Cheap window test first: a day or week window covers a small
-                # slice of a multi-day log, and the json.loads this skips is
-                # what made a cold scan expensive. A line the check cannot read
-                # exactly falls through to the full parse and the full test
-                # below, so a skipped row is always one the parse would have
-                # skipped as well - same output, fewer parses.
-                if _line_outside_window(line, lo, hi):
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if realm and not row_matches_realm(row, realm):
-                    continue
-                at = row.get("at") or 0
-                if at < lo or at > hi:
-                    continue
-                key = int((at - origin) // step)
-                bucket = buckets.setdefault(key, {
-                    "at": origin + key * step, "requests": 0, "errors": 0,
-                    "prompt_tokens": 0, "completion_tokens": 0,
-                    "reasoning_tokens": 0, "cached_tokens": 0,
-                    "total_tokens": 0, "credit": 0.0,
-                })
-                outcome = row_outcome(row)
-                if outcome == "completed":
-                    bucket["requests"] += 1
-                    for field in ("prompt_tokens", "completion_tokens",
-                                  "reasoning_tokens", "cached_tokens",
-                                  "total_tokens"):
-                        bucket[field] += (row.get(field) or 0)
-                else:
-                    bucket["errors"] += 1
-                credit = row.get("credit") or 0
-                if outcome != "client_aborted":
-                    bucket["credit"] += credit
-                if credit > 0:
-                    seq = -credit_seq
-                    credit_seq += 1
-                    if len(credits) < _SERIES_CREDITS_KEEP:
-                        heapq.heappush(credits,
-                                       (at, seq, _series_credit_entry(at, row)))
-                    elif (at, seq) > (credits[0][0], credits[0][1]):
-                        heapq.heapreplace(credits,
-                                          (at, seq, _series_credit_entry(at, row)))
+                _fold_ts_line(line)
     except FileNotFoundError:
         pass
     except Exception as exc:
@@ -6159,32 +6310,39 @@ def _count_usage_scan(state):
 
 
 def _count_usage_rows_uncached(realm=None):
-    """增量计数：把折叠推进到文件尾，返回 realm 对应的行数。
-
-    状态按「本进程数到哪」记账（offset/tail/n/n_realm），每次调用只数新增
-    的字节；位置校验不过（截断、换文件、同尺寸重写）才从零重数。realm 为
-    空返回总行数，否则返回该 realm 桶里的行数。
-    """
+    """增量计数：把折叠推进到文件尾，返回 realm 对应的行数。"""
     state = _count_state
     with _count_state_lock:
         log_key = _usage_log_key()
-        if not _log_resume_ok(state, log_key):
-            state.update({"offset": 0, "tail": b"", "n": 0, "n_realm": {}})
+        archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
+        if not _log_resume_ok(state, log_key) or state.get("archive_sig", ()) != archive_sig:
+            state.update({"offset": 0, "tail": b"", "archive_sig": (),
+                          "n": 0, "n_realm": {}})
         state["key"] = log_key
+        if state["offset"] == 0 and not state.get("archive_sig"):
+            for seg in wb_usage_gov.list_archive_segments(USAGE_DIR):
+                try:
+                    with wb_usage_gov.open_usage_binary(seg) as fh:
+                        for raw in fh:
+                            line = raw.decode("utf-8").strip()
+                            if line:
+                                _count_usage_line(state, line)
+                except Exception as exc:
+                    log("usage archive count failed: %s" % exc)
+                    state.update({"offset": 0, "tail": b"", "archive_sig": (),
+                                  "n": 0, "n_realm": {}})
+                    break
         offset, error = _count_usage_scan(state)
         n = state["n"]
         counts = state["n_realm"]
         if error is None:
             state["offset"] = offset
             state["tail"] = _log_tail_signature(offset)
+            state["archive_sig"] = archive_sig
         else:
-            # 出错的那一行（非法 UTF-8 才会走到这里）可能已经半折进去了：
-            # 这份状态整个作废，下次从零重数——by_account 折叠同款处理。
-            # 这一次仍返回已经折到的部分：旧实现的文本层按块解码，坏行落在
-            # 第一块里时整次报 0、落在后面时给部分数；新实现稳定地给出坏行
-            # 之前的行数，任何情况下都不会更差。
             log("usage count failed: %s" % error)
-            state.update({"offset": 0, "tail": b"", "n": 0, "n_realm": {}})
+            state.update({"offset": 0, "tail": b"", "archive_sig": (),
+                          "n": 0, "n_realm": {}})
         if not realm:
             return n
         return counts.get(realm, 0)
@@ -6673,12 +6831,9 @@ def _recent_index_resume_ok(state, log_key):
 
 
 def _recent_index_ready(realm_filtered=False):
-    """扩到文件尾的索引快照；None 表示这次查询走老路（count + 反向读）。
-
-    顺序固定：先看文件戳（外部改动）→ 位置校验（截断/替换/同尺寸重写）→
-    归属口径（realm_map 变了整份重折）→ 续读到尾 → realm 查询再验一次归属。
-    """
     if not _recent_index_enabled():
+        return None
+    if wb_usage_gov.archive_signature(USAGE_DIR):
         return None
     with _recent_index_lock:
         state = _recent_index_state
@@ -6859,6 +7014,28 @@ def _recent_backward_page(realm, page, limit):
         pass
     except Exception as exc:
         log("recent_usage read failed: %s" % exc)
+    if len(matching) < target_count:
+        for seg in reversed(wb_usage_gov.list_archive_segments(USAGE_DIR)):
+            if len(matching) >= target_count:
+                break
+            try:
+                with wb_usage_gov.open_usage_binary(seg) as fh:
+                    seg_rows = fh.read().splitlines()
+                for raw in reversed(seg_rows):
+                    st = raw.strip()
+                    if not st:
+                        continue
+                    try:
+                        item = json.loads(st.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    if realm and not row_matches_realm(item, realm):
+                        continue
+                    matching.append(item)
+                    if len(matching) >= target_count:
+                        break
+            except Exception:
+                continue
     start_idx = (page - 1) * limit
     end_idx = start_idx + limit
     return matching[start_idx:end_idx]
@@ -6939,6 +7116,36 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
         pass
     except Exception as exc:
         log("recent filtered read failed: %s" % exc)
+    if not stop and len(matching) < need and scanned < scan_cap:
+        for seg in reversed(wb_usage_gov.list_archive_segments(USAGE_DIR)):
+            if stop or len(matching) >= need or scanned >= scan_cap:
+                break
+            try:
+                with wb_usage_gov.open_usage_binary(seg) as fh:
+                    seg_rows = fh.read().splitlines()
+                for raw in reversed(seg_rows):
+                    st = raw.strip()
+                    if not st:
+                        continue
+                    try:
+                        item = json.loads(st.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    if scanned >= scan_cap:
+                        truncated = True
+                        stop = True
+                        break
+                    scanned += 1
+                    if realm and not row_matches_realm(item, realm):
+                        continue
+                    if recent_filter_match(item, **filters):
+                        matching.append(item)
+                        if len(matching) >= need:
+                            truncated = True
+                            stop = True
+                            break
+            except Exception:
+                continue
     return matching, scanned, truncated
 
 
@@ -7230,6 +7437,10 @@ UPDATES = None
 ACCOUNTS_DIR = os.environ.get("ACCOUNTS_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'accounts')
 wb_pool_scope.configure_separation_resolver(
     lambda: wb_settings.pool_separation_enabled(ACCOUNTS_DIR))
+try:
+    wb_tap.configure(accounts_dir=ACCOUNTS_DIR, usage_dir=USAGE_DIR)
+except Exception:
+    pass
 try:
     # Panel-set version overrides ride on top of the verified defaults; the
     # identity module only changes the version strings it sends.
@@ -8073,7 +8284,7 @@ def usage_by_account_etag():
     return _cache_etag("by-account", "all", built_at)
 
 
-_byacct_state = {"buckets": None, "offset": 0, "key": None, "tail": b""}
+_byacct_state = {"buckets": None, "offset": 0, "key": None, "tail": b"", "archive_sig": ()}
 # The wrapper above holds _byacct_lock while it rebuilds and then calls in
 # here, and _usage_by_account_uncached() is also called straight from the
 # bench and the tests; a lock of its own keeps the refresh from re-entering
@@ -8118,26 +8329,39 @@ def _usage_by_account_buckets():
     """
     with _byacct_state_lock:
         log_key = _usage_log_key()
+        archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
         if _byacct_state["buckets"] is None:
             # 全新状态（进程刚起来）：先问 checkpoint，问不到才从零折起。
-            if not _usage_cache_adopt_by_account(_byacct_state, log_key):
-                _byacct_state.update({"buckets": {}, "offset": 0, "tail": b""})
-        elif not _log_resume_ok(_byacct_state, log_key):
-            _byacct_state.update({"buckets": {}, "offset": 0, "tail": b""})
+            if not _usage_cache_adopt_by_account(_byacct_state, log_key,
+                                                 archive_sig=archive_sig):
+                _byacct_state.update({"buckets": {}, "offset": 0, "tail": b"",
+                                      "archive_sig": ()})
+        elif (not _log_resume_ok(_byacct_state, log_key)
+              or _byacct_state.get("archive_sig", ()) != archive_sig):
+            _byacct_state.update({"buckets": {}, "offset": 0, "tail": b"",
+                                  "archive_sig": ()})
         _byacct_state["key"] = log_key
-        offset, error = _scan_usage_from(
-            _byacct_state["offset"],
-            lambda row: _fold_usage_by_account(row, _byacct_state["buckets"]))
+        fold_fn = lambda row: _fold_usage_by_account(row, _byacct_state["buckets"])
+        arch_err = None
+        if _byacct_state["offset"] == 0 and not _byacct_state.get("archive_sig"):
+            arch_err = _scan_archive_segments(
+                wb_usage_gov.list_archive_segments(USAGE_DIR), fold_fn)
+        if arch_err is not None:
+            offset, error = _byacct_state["offset"], arch_err
+        else:
+            offset, error = _scan_usage_from(_byacct_state["offset"], fold_fn)
         buckets = _byacct_state["buckets"]
         if error is None:
             _byacct_state["offset"] = offset
             _byacct_state["tail"] = _log_tail_signature(offset)
+            _byacct_state["archive_sig"] = archive_sig
         else:
             # The row that stopped the fold may have half applied
             # itself, so this view starts over next call - the full
             # scan it replaces does the same on every call.
             log("usage_by_account failed: %s" % error)
-            _byacct_state.update({"buckets": {}, "offset": 0, "tail": b""})
+            _byacct_state.update({"buckets": {}, "offset": 0, "tail": b"",
+                                  "archive_sig": ()})
         out = {k: dict(v) for k, v in buckets.items()}
     if error is None:
         _usage_cache_maybe_save("by_account", offset)
@@ -8451,39 +8675,35 @@ def _analytics_all_time(realm, pricing_on=None):
 
 
 def _analytics_state_advance(realm, pricing_on=None):
-    """（不折叠）取/建状态、采纳 checkpoint、判废归零、记指纹。
-
-    调用方必须已持有 _analytics_state_lock。返回本次扫描取到的价表代次
-    （与记进状态指纹的是同一份）。状态是否「冷」（这次要付一次全量重折）看
-    state["offset"]：> 0 表示有可续折的数据，0 表示折叠要从文件头开始——
-    状态刚建、刚被价表 / realm / 日志判废、或 checkpoint 采纳失败。与
-    snapshot 侧同一套分工：采纳/判废只有这一段定义，_analytics_state_ready
-    与窗口路径的冷热判定（_analytics_state_cold）共用它，两边不会漂移。
-    """
     state = _analytics_state.get(realm)
     if state is None:
         state = _analytics_state[realm] = {"maps": _new_analytics_maps(),
                                            "offset": 0, "key": None,
                                            "pricing": None, "realm": None,
-                                           "tail": b"", "days": {},
+                                           "tail": b"", "archive_sig": (),
+                                           "days": {},
                                            "days_floor": None, "max_at": 0,
                                            "hours_keep": True,
                                            "hits": [], "hits_overflow": False}
     pricing = _pricing_inputs(pricing_on)
     realm_inputs = _realm_inputs()
     log_key = _usage_log_key()
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
     fresh = _pricing_record_new() if (pricing is not None
                                       and pricing[0]) else None
     if state["key"] is None:
-        # 全新状态（进程刚起来）：先问 checkpoint，问不到才从零折起。
-        if not _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
+        if not _usage_cache_adopt_analytics(realm, state, log_key, pricing,
+                                            realm_inputs, archive_sig=archive_sig):
             state.update({"maps": _new_analytics_maps(), "offset": 0, "tail": b"",
+                          "archive_sig": (),
                           "days": {}, "days_floor": None, "max_at": 0,
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm_inputs
+            or state.get("archive_sig", ()) != archive_sig
             or not _log_resume_ok(state, log_key)):
         state.update({"maps": _new_analytics_maps(), "offset": 0, "tail": b"",
+                      "archive_sig": (),
                       "days": {}, "days_floor": None, "max_at": 0,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
     state.update({"realm": realm_inputs, "key": log_key})
@@ -8491,41 +8711,18 @@ def _analytics_state_advance(realm, pricing_on=None):
 
 
 def _analytics_state_cold(realm, pricing_on=None):
-    """窗口请求现在会不会付一次全量重折？True = 会（窗口改走冷扫描）。
-
-    调用方必须已持有 _analytics_state_lock。语义与 _usage_snap_state_cold
-    逐条相同：判定不折叠、不写结果，窗口请求不会把状态冻在冷态（offset 仍是
-    0，下一个 all-time 半的请求照样从零折到文件尾），重折之后两边字节一致。
-    """
     _analytics_state_advance(realm, pricing_on)
-    return _analytics_state[realm]["offset"] <= 0
+    st = _analytics_state[realm]
+    return st["offset"] <= 0 and not st.get("archive_sig")
 
 
 def _analytics_state_ready(realm, pricing_on=None):
-    """把 `realm` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
-
-    调用方必须已持有 _analytics_state_lock。日桶、小时子表与 all-time 折叠
-    共用这一次扫描（见 _fold_usage_analytics 的 also），窗口半与 all-time 半
-    因此描述同一段字节。
-
-    `hours_keep` 标记这份状态要维护小时子表（剪枝线比日桶短，见
-    _prune_day_buckets）；`max_at` 是折过的最大 at（含 realm 不匹配的行），
-    小时窗口靠它判断窗口上界有没有切掉桶里的行。
-
-    状态指纹是「折叠行真正用到的价」记录（T15，见「用到的价」状态指纹一节）：
-    折叠时逐行更新（state["pricing"]），扫描成功后刷时间线投影摘要
-    （_pricing_record_close），判废走 _pricing_used_unchanged。
-
-    采纳 checkpoint 与判废归零在 _analytics_state_advance 里（窗口路径的
-    冷热判定也用那一段），这里只管折到文件尾。
-    """
     pricing = _analytics_state_advance(realm, pricing_on)
     state = _analytics_state[realm]
     priced = state["pricing"]
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
 
     def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那天里它所属那小时
-        # 的窗口半（过滤与算价只做一次）。
         at = row.get("at") or 0
         if at > state["max_at"]:
             state["max_at"] = at
@@ -8541,10 +8738,17 @@ def _analytics_state_ready(realm, pricing_on=None):
             row, realm, state["maps"], _ANALYTICS_ALL, pricing_on, also=also,
             pricing=pricing, priced=priced)
 
+    arch_err = None
+    if state["offset"] == 0 and not state.get("archive_sig"):
+        arch_err = _scan_archive_segments(
+            wb_usage_gov.list_archive_segments(USAGE_DIR), fold)
+    if arch_err is not None:
+        return state, state["offset"], arch_err
     offset, error = _scan_usage_from(state["offset"], fold)
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
+        state["archive_sig"] = archive_sig
         _pricing_record_close(priced, pricing)
     return state, offset, error
 
@@ -8744,10 +8948,15 @@ def _scan_usage_analytics_window(realm, since, until, stop_at=None, pricing_on=N
         _fold_usage_analytics(row, realm, maps, _ANALYTICS_WINDOW, pricing_on,
                               pricing=pricing)
 
-    _, error = _scan_usage_from(
-        0, fold, stop_at=stop_at,
-        skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+    skip_fn = lambda line: _line_outside_window(line, since, until)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since, until)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, stop_at=stop_at,
+            skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     return maps
@@ -9547,12 +9756,14 @@ def _scan_usage_snapshot_window_days(r, since, until, pricing_on=None):
         _fold_usage_snapshot(row, bucket, r, None, None, pricing_on,
                              pricing=pricing)
 
-    _, error = _scan_usage_from(
-        0, fold,
-        skip=lambda line: _line_outside_window(line, since or None,
-                                               until or None),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+    skip_fn = lambda line: _line_outside_window(line, since or None, until or None)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since or None, until or None)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since or None),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9562,21 +9773,6 @@ def _scan_usage_snapshot_window_days(r, since, until, pricing_on=None):
 
 
 def _scan_usage_snapshot_window_hours(r, since, until, pricing_on=None):
-    """窗口半的冷路径：整段扫一遍，先按小时分桶再相加。
-
-    小时层状态不可用（还没折过、被剪枝、折叠出错、那天的格点不成立）时走
-    这里。结果必须与小时桶状态给出的窗口半逐字节一致：窗口起点是本地整点
-    （until 给出时终点也落在同一套格点上），两边装的是同一批行、同一个
-    「按（日，小时）分组」的求和口径，只是桶一个现折、一个存量。
-
-    分组与 _usage_hour_bucket 同一套算术（日键 + 离午夜多少个 3600 秒），
-    但这里对 at 早于本地午夜的行照折不误（键可以是负的）：状态侧那种行会
-    把整张小时表摘掉、窗口退回这条路径，所以这条路径必须把它们算进去。
-    排序按 (日键, 序号) 数值序，与状态侧的遍历顺序一致。
-
-    价表在本函数开头取一次，行级记忆（见「行级结果记忆」）跟着这一批扫描
-    走：同一批行通常刚在 all-time 半算过价与日键，这里几乎全中。
-    """
     pricing = _pricing_inputs(pricing_on)
     hours = {}
     day_ats = {}
@@ -9598,12 +9794,14 @@ def _scan_usage_snapshot_window_hours(r, since, until, pricing_on=None):
         _fold_usage_snapshot(row, bucket, r, None, None, pricing_on,
                              pricing=pricing)
 
-    _, error = _scan_usage_from(
-        0, fold,
-        skip=lambda line: _line_outside_window(line, since or None,
-                                               until or None),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+    skip_fn = lambda line: _line_outside_window(line, since or None, until or None)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since or None, until or None)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since or None),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9614,7 +9812,6 @@ def _scan_usage_snapshot_window_hours(r, since, until, pricing_on=None):
 
 def _scan_usage_analytics_window_days(realm, since, until, stop_at=None,
                                       pricing_on=None):
-    """窗口半 analytics 的冷路径：按日分桶再相加（见 snapshot 版）。"""
     pricing = _pricing_inputs(pricing_on)
     days = {}
 
@@ -9631,10 +9828,15 @@ def _scan_usage_analytics_window_days(realm, since, until, stop_at=None,
         _fold_usage_analytics(row, realm, maps, _ANALYTICS_WINDOW, pricing_on,
                               pricing=pricing)
 
-    _, error = _scan_usage_from(
-        0, fold, stop_at=stop_at,
-        skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+    skip_fn = lambda line: _line_outside_window(line, since, until)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since, until)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, stop_at=stop_at,
+            skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9645,18 +9847,6 @@ def _scan_usage_analytics_window_days(realm, since, until, stop_at=None,
 
 def _scan_usage_analytics_window_hours(realm, since, until, stop_at=None,
                                        pricing_on=None):
-    """窗口半 analytics 的冷路径（起点整小时）：按小时分桶再相加。
-
-    小时层不可用（还没折过、被剪枝、折叠出错、until 切在桶中间）时走这里。
-    结果必须与小时桶状态给出的窗口半逐字节一致：两边装的是同一批行、同一个
-    「按小时分组」的求和口径，只是桶一个现折、一个存量。
-
-    分桶与折叠侧同一条规则（离那天的本地午夜多少秒）；本地午夜落在不存在
-    的小时里时这一天的小时键会变成负数，求和照样把它算进去（分组只是浮点
-    结合顺序的载体），所以这条冷路径不依赖格点是否成立。
-
-    价表在本函数开头取一次，行级记忆（见「行级结果记忆」）跟着这一批扫描走。
-    """
     pricing = _pricing_inputs(pricing_on)
     days = {}
 
@@ -9678,10 +9868,15 @@ def _scan_usage_analytics_window_hours(realm, since, until, stop_at=None,
         _fold_usage_analytics(row, realm, maps, _ANALYTICS_WINDOW, pricing_on,
                               pricing=pricing)
 
-    _, error = _scan_usage_from(
-        0, fold, stop_at=stop_at,
-        skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+    skip_fn = lambda line: _line_outside_window(line, since, until)
+    skip_raw_fn = lambda raw: _line_outside_window_bytes(raw, since, until)
+    error = _scan_archive_segments(
+        wb_usage_gov.list_archive_segments(USAGE_DIR, since=since),
+        fold, skip=skip_fn, skip_raw=skip_raw_fn)
+    if error is None:
+        _, error = _scan_usage_from(
+            0, fold, stop_at=stop_at,
+            skip=skip_fn, skip_raw=skip_raw_fn)
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9868,29 +10063,39 @@ def _usage_series_state_ready(r):
             "days": {}, "days_floor": None, "max_at": 0, "credits": [],
             "minutes": {}, "minutes_from": None,
             "hits": [], "hits_overflow": False,
-            "offset": 0, "key": None, "realm": None, "tail": b""}
+            "offset": 0, "key": None, "realm": None, "tail": b"",
+            "archive_sig": ()}
     realm = _realm_inputs()
     log_key = _usage_log_key()
+    archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
     if state["key"] is None:
         # 全新状态（进程刚起来）：先问 checkpoint，问不到才从零折起。
-        if not _usage_cache_adopt_series(r, state, log_key, realm):
+        if not _usage_cache_adopt_series(r, state, log_key, realm,
+                                         archive_sig=archive_sig):
             state.update({"days": {}, "days_floor": None, "max_at": 0,
                           "credits": [], "minutes": {}, "minutes_from": None,
                           "hits": [], "hits_overflow": False,
-                          "offset": 0, "tail": b""})
-    elif state["realm"] != realm or not _log_resume_ok(state, log_key):
+                          "offset": 0, "tail": b"", "archive_sig": ()})
+    elif (state["realm"] != realm
+          or state.get("archive_sig", ()) != archive_sig
+          or not _log_resume_ok(state, log_key)):
         state.update({"days": {}, "days_floor": None, "max_at": 0,
                       "credits": [], "minutes": {}, "minutes_from": None,
                       "hits": [], "hits_overflow": False,
-                      "offset": 0, "tail": b""})
+                      "offset": 0, "tail": b"", "archive_sig": ()})
     state.update({"realm": realm, "key": log_key})
-    offset, error = _scan_usage_from(
-        state["offset"], lambda row: _fold_usage_series(row, r, state))
+    fold_fn = lambda row: _fold_usage_series(row, r, state)
+    arch_err = None
+    if state["offset"] == 0 and not state.get("archive_sig"):
+        arch_err = _scan_archive_segments(
+            wb_usage_gov.list_archive_segments(USAGE_DIR), fold_fn)
+    if arch_err is not None:
+        return state, state["offset"], arch_err
+    offset, error = _scan_usage_from(state["offset"], fold_fn)
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
-        # 折叠途中的剪枝是按上限触发的，收尾再剪一次，落盘的环就是保留窗口
-        # 以内的那一批（状态不折时这里也不花时间：环大小 <= 上限）。
+        state["archive_sig"] = archive_sig
         _prune_series_minutes(state)
     return state, offset, error
 
@@ -10449,6 +10654,7 @@ _usage_cache_legacy_data = _USAGE_CACHE_LEGACY_UNREAD
 # 类的推进带着白写一遍。v4 起写盘也按类分开：只重写「有推进的那一类」。
 _usage_cache_progress = {}
 _usage_cache_checkpointed = {}
+_usage_cache_archive_sigs = {}
 _usage_cache_last_attempt = time.time()
 
 # 补写（retry）状态：某一类这次被跳过（状态锁被占 / 状态不可序列化）时不能
@@ -11122,7 +11328,9 @@ def _usage_cache_remaining_ok(entry):
     """
     if not isinstance(entry, dict):
         return False
-    if not _usage_cache_int(entry.get("offset")) or entry.get("offset") <= 0:
+    offset = entry.get("offset")
+    has_archives = bool(entry.get("archive_sig"))
+    if not _usage_cache_int(offset) or offset < 0 or (offset == 0 and not has_archives):
         return False
     if not isinstance(entry.get("tail"), str):
         return False
@@ -11345,17 +11553,21 @@ def _usage_cache_take(kind, realm=None):
     return None
 
 
-def _usage_cache_position_ok(entry, log_key):
-    """校验一份状态的 (offset, key, tail)；不合格返回 None。
-
-    复用 #189 的两个原语而不是另造一套：offset 必须仍落在同一个文件的现有
-    字节里（dev/ino 相同、当前 size >= offset），并且 offset 前的最后 64 字节
-    与写下时一致——文件被替换、截短、copytruncate 后重写都会被这两条挡住。
-    """
+def _usage_cache_position_ok(entry, log_key, archive_sig=None):
+    """校验一份状态的 (offset, key, tail, archive_sig)；不合格返回 None。"""
     offset = entry.get("offset")
     key = entry.get("key")
     tail_hex = entry.get("tail")
-    if not _usage_cache_int(offset) or offset <= 0:
+    cur_sig = list(wb_usage_gov.archive_signature(USAGE_DIR)
+                   if archive_sig is None else archive_sig)
+    entry_sig = entry.get("archive_sig")
+    if entry_sig is None:
+        entry_sig = []
+    if entry_sig != cur_sig:
+        return None
+    if not _usage_cache_int(offset) or offset < 0:
+        return None
+    if offset == 0 and not cur_sig:
         return None
     if not isinstance(key, list) or len(key) != 3 or not all(
             _usage_cache_int(v) for v in key):
@@ -11366,9 +11578,12 @@ def _usage_cache_position_ok(entry, log_key):
         tail = bytes.fromhex(tail_hex)
     except ValueError:
         return None
-    if not _log_offset_holds(tuple(key), log_key, offset):
-        return None
-    if _log_tail_signature(offset) != tail:
+    if offset > 0:
+        if not _log_offset_holds(tuple(key), log_key, offset):
+            return None
+        if _log_tail_signature(offset) != tail:
+            return None
+    elif tail:
         return None
     return offset, tail
 
@@ -11386,35 +11601,24 @@ def _usage_cache_fingerprints_ok(entry, pricing_used_ok, realm_key):
     return entry.get("realm_inputs") == realm_key
 
 
-def _usage_cache_note_adopted(kind, offset):
-    """采用成功后的节流初始化：刚加载的 offset 不算「有新字节要写」。
-
-    不初始化的话，重启后第一次刷新会把「offset 从 0 涨到文件尾」当成一次大
-    推进，白白重写一份内容相同的文件。
-    """
+def _usage_cache_note_adopted(kind, offset, archive_sig=()):
+    """采用成功后的节流初始化：刚加载的 offset 不算「有新字节要写」。"""
     global _usage_cache_last_attempt
     with _usage_cache_lock:
         if offset > _usage_cache_progress.get(kind, 0):
             _usage_cache_progress[kind] = offset
         if offset > _usage_cache_checkpointed.get(kind, 0):
             _usage_cache_checkpointed[kind] = offset
+        _usage_cache_archive_sigs[kind] = tuple(archive_sig or ())
         _usage_cache_last_attempt = time.time()
 
 
-def _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm):
-    """把 checkpoint 里对应 realm 的 snapshot 折叠装进 state；成功返回 True。
-
-    调用方持有 _usage_snap_state_lock，并且只在 state 全新时调用：采用只把
-    offset/tail 往前挪，折叠逻辑一行不动。
-
-    闭窗口的边沿账（hits/hits_overflow）是这一份的必填项：旧版 checkpoint
-    没有这两个键，会被拒 → 升级后第一次刷新重折一次（一次性代价，与
-    v3→v4 缺小时表时的处置一致）。
-    """
+def _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm, archive_sig=None):
     entry = _usage_cache_take("snapshot", r)
     if entry is None:
         return False
-    position = _usage_cache_position_ok(entry, log_key)
+    cur_sig = wb_usage_gov.archive_signature(USAGE_DIR) if archive_sig is None else tuple(archive_sig)
+    position = _usage_cache_position_ok(entry, log_key, archive_sig=cur_sig)
     if position is None:
         return False
     if not _usage_cache_fingerprints_ok(
@@ -11437,46 +11641,40 @@ def _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm):
         return False
     offset, tail = position
     state.update({"snap": snap, "offset": offset, "tail": tail,
+                  "archive_sig": cur_sig,
                   "days": days, "days_floor": floor,
                   "hours_floor_at": _hours_floor_on_adopt(days, hours_floor),
                   "hits": list(hits), "hits_overflow": overflow,
-                  # 「用到的价」记录跟着状态一起装进来：后续增量折叠继续往
-                  # 这份记录里加，下一次判废拿它比对当前价表。
                   "pricing": _copy_pricing_record(entry.get("pricing"))})
-    _usage_cache_note_adopted("snapshot", offset)
+    _usage_cache_note_adopted("snapshot", offset, archive_sig=cur_sig)
     return True
 
 
-def _usage_cache_adopt_by_account(state, log_key):
+def _usage_cache_adopt_by_account(state, log_key, archive_sig=None):
     """by_account 折叠的采用；这一份没有价格/realm 指纹（折叠不读它们）。"""
     entry = _usage_cache_take("by_account")
     if entry is None:
         return False
-    position = _usage_cache_position_ok(entry, log_key)
+    cur_sig = wb_usage_gov.archive_signature(USAGE_DIR) if archive_sig is None else tuple(archive_sig)
+    position = _usage_cache_position_ok(entry, log_key, archive_sig=cur_sig)
     if position is None:
         return False
     buckets = entry.get("buckets")
     if not _usage_cache_buckets_ok(buckets):
         return False
     offset, tail = position
-    state.update({"buckets": buckets, "offset": offset, "tail": tail})
-    _usage_cache_note_adopted("by_account", offset)
+    state.update({"buckets": buckets, "offset": offset, "tail": tail,
+                  "archive_sig": cur_sig})
+    _usage_cache_note_adopted("by_account", offset, archive_sig=cur_sig)
     return True
 
 
-def _usage_cache_adopt_remaining(state, log_key):
-    """剩余用量折叠的采用；同样没有价格/realm 指纹（折叠不读它们）。
-
-    事件日志的位置在这里单独校验：它很小，位置对不上就整份放弃——冷读一遍
-    两个文件比「先采用一半、再发现对不上」简单得多。
-    每个 pair 还要过一遍 _pair_repair：旧版写出的缓冲按日志顺序排列，`at`
-    可能回退几毫秒，这里统一整理成按 `at` 稳定排序的规范形态（有序的文件
-    上它就是一次 O(n) 的核对）。整理不了的（负增量=坏数据）整份放弃。
-    """
+def _usage_cache_adopt_remaining(state, log_key, archive_sig=None):
     entry = _usage_cache_take("remaining")
     if entry is None or not _usage_cache_remaining_ok(entry):
         return False
-    position = _usage_cache_position_ok(entry, log_key)
+    cur_sig = wb_usage_gov.archive_signature(USAGE_DIR) if archive_sig is None else tuple(archive_sig)
+    position = _usage_cache_position_ok(entry, log_key, archive_sig=cur_sig)
     if position is None:
         return False
     try:
@@ -11497,22 +11695,25 @@ def _usage_cache_adopt_remaining(state, log_key):
         if not _pair_repair(buf):
             return False
         usage[(uid, model)] = buf
-    state["log"] = {"offset": offset, "key": tuple(entry["key"]), "tail": tail}
+    state["log"] = {"offset": offset, "key": tuple(entry["key"]), "tail": tail,
+                    "archive_sig": cur_sig}
     state["file"] = file_state
     state["usage"] = usage
     state["events"] = [dict(event) for event in entry["events"]]
     state["keys"] = {(event["account"], event["model"], float(event["reset"]))
                      for event in state["events"]}
-    _usage_cache_note_adopted("remaining", offset)
+    _usage_cache_note_adopted("remaining", offset, archive_sig=cur_sig)
     return True
 
 
-def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
+def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs,
+                                 archive_sig=None):
     """analytics all-time 折叠的采用；闭窗口的边沿账是必填项（见 snapshot 版）。"""
     entry = _usage_cache_take("analytics", realm)
     if entry is None:
         return False
-    position = _usage_cache_position_ok(entry, log_key)
+    cur_sig = wb_usage_gov.archive_signature(USAGE_DIR) if archive_sig is None else tuple(archive_sig)
+    position = _usage_cache_position_ok(entry, log_key, archive_sig=cur_sig)
     if position is None:
         return False
     if not _usage_cache_fingerprints_ok(
@@ -11535,19 +11736,21 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
         return False
     offset, tail = position
     state.update({"maps": maps, "offset": offset, "tail": tail,
+                  "archive_sig": cur_sig,
                   "days": days, "days_floor": floor, "max_at": max_at,
                   "hits": list(hits), "hits_overflow": overflow,
                   "pricing": _copy_pricing_record(entry.get("pricing"))})
-    _usage_cache_note_adopted("analytics", offset)
+    _usage_cache_note_adopted("analytics", offset, archive_sig=cur_sig)
     return True
 
 
-def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
+def _usage_cache_adopt_series(r, state, log_key, realm_inputs, archive_sig=None):
     """时间序列状态的采用；这一份只有 realm 指纹（折叠不算价）。"""
     entry = _usage_cache_take("series", r)
     if entry is None:
         return False
-    position = _usage_cache_position_ok(entry, log_key)
+    cur_sig = wb_usage_gov.archive_signature(USAGE_DIR) if archive_sig is None else tuple(archive_sig)
+    position = _usage_cache_position_ok(entry, log_key, archive_sig=cur_sig)
     if position is None:
         return False
     realm_key = _realm_inputs_key(realm_inputs)
@@ -11584,10 +11787,11 @@ def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
     offset, tail = position
     state.update({"days": days, "days_floor": floor, "max_at": max_at,
                   "credits": credits, "offset": offset, "tail": tail,
+                  "archive_sig": cur_sig,
                   "minutes": _usage_cache_minutes_state(minutes),
                   "minutes_from": minutes_from,
                   "hits": list(hits), "hits_overflow": overflow})
-    _usage_cache_note_adopted("series", offset)
+    _usage_cache_note_adopted("series", offset, archive_sig=cur_sig)
     return True
 
 
@@ -11643,18 +11847,12 @@ def _usage_cache_minutes_copy(minutes):
 
 
 def _usage_cache_snapshot_entry(realm, state):
-    """一份 snapshot 状态的 JSON 形态；不适合落盘时返回 None。
-
-    只写「折叠成功过」的状态：错误路径会把 offset 归零，这里直接跳过——
-    offset 为 0 的缓存没有任何加速作用，写进去只会让加载端白校验一遍。
-    """
+    """一份 snapshot 状态的 JSON 形态；不适合落盘时返回 None。"""
     offset = state.get("offset") or 0
     tail = state.get("tail")
-    if offset <= 0 or not isinstance(tail, bytes) or state.get("snap") is None:
+    archive_sig = [list(item) for item in (state.get("archive_sig") or ())]
+    if (offset <= 0 and not archive_sig) or not isinstance(tail, bytes) or state.get("snap") is None:
         return None
-    # 「用到的价」记录（T15；见「用到的价」状态指纹一节）：形状不合格就不写。
-    # 记录为 None（总开关关着 / 价表读不出来）时也跳过——那份折叠没读任何价，
-    # 落盘没有任何加速作用（采纳端只认「记录也是 None」这一种一致）。
     record = state.get("pricing")
     if not _pricing_record_ok(record):
         return None
@@ -11663,28 +11861,16 @@ def _usage_cache_snapshot_entry(realm, state):
     if realm_key is None:
         return None
     if not _realm_fold_reproducible(realm_inputs[1]):
-        # 这次折叠的归属冷进程复现不了（见 _realm_fold_reproducible）：写下去
-        # 会被按新归属当成有效。宁可这次不写，等池就绪/重载后再写。
         return None
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
-            # 记录的深拷贝在锁内做，序列化在锁外做（同下面几份深拷贝）。
+            "archive_sig": archive_sig,
             "pricing": _copy_pricing_record(record), "realm_inputs": realm_key,
-            # 深拷贝在锁内做，序列化在锁外做（见 _usage_cache_collect）。
             "snap": _copy_usage_snapshot(state["snap"]),
-            # 按日分桶的窗口半：与 all-time 半同一次扫描折出来的，位置也
-            # 跟着同一条 offset/tail 校验，不另设一套。日桶里还挂着小时
-            # 子表（T9 的小时层），深拷贝必须跟着一起做。
             "days": _usage_cache_days_copy(state.get("days"),
                                            _copy_snapshot_day),
             "days_floor": state.get("days_floor"),
-            # 小时层的剪枝线（见 _hours_cover）：缺了它重启后的小时层要么
-            # 不折（None 直接挡住 _usage_hour_bucket），要么服务了被剪过的
-            # 天——两者都不对，所以它和日桶一起落盘。
             "hours_floor_at": state.get("hours_floor_at"),
-            # 闭窗口的边沿账（见 _closed_window_hit_record）：直到某刻没有行
-            # 落在整秒上的证明。旧版 checkpoint 没有这两个键，采用端因此
-            # 拒整份、升级后一次性重折。
             "hits": list(state["hits"]),
             "hits_overflow": bool(state["hits_overflow"])}
 
@@ -11694,29 +11880,25 @@ def _usage_cache_by_account_entry(state):
     offset = state.get("offset") or 0
     tail = state.get("tail")
     buckets = state.get("buckets")
-    if offset <= 0 or not isinstance(tail, bytes) or not isinstance(buckets, dict):
+    archive_sig = [list(item) for item in (state.get("archive_sig") or ())]
+    if (offset <= 0 and not archive_sig) or not isinstance(tail, bytes) or not isinstance(buckets, dict):
         return None
     return {"offset": offset, "key": list(state["key"] or (0, 0, 0)),
-            "tail": tail.hex(),
-            # 深拷贝：序列化在锁外做，桶里的 models 必须和活状态脱钩。
+            "tail": tail.hex(), "archive_sig": archive_sig,
             "buckets": {k: dict(v, models=dict(v.get("models") or {}))
                         for k, v in buckets.items()}}
 
 
 def _usage_cache_remaining_entry(state):
-    """剩余用量折叠的 JSON 形态；同上，只写折叠成功过的。
-
-    两份位置都要带上：usage.jsonl 的（加载端靠 _usage_cache_position_ok
-    校验）和事件日志的（很小，加载端整份比对）。缓冲以 "uid\\x1fmodel" 为
-    键——JSON 的对象键只能是字符串。
-    """
+    """剩余用量折叠的 JSON 形态；同上，只写折叠成功过的。"""
     log = state.get("log") or {}
     file_slot = state.get("file") or {}
     events = state.get("events")
     usage = state.get("usage")
     offset = log.get("offset") or 0
     tail = log.get("tail")
-    if offset <= 0 or not isinstance(tail, bytes):
+    archive_sig = [list(item) for item in (log.get("archive_sig") or ())]
+    if (offset <= 0 and not archive_sig) or not isinstance(tail, bytes):
         return None
     if not isinstance(events, list) or not isinstance(usage, dict):
         return None
@@ -11731,7 +11913,7 @@ def _usage_cache_remaining_entry(state):
             "base": int(pair.get("base") or 0),
         }
     return {"offset": offset, "key": list(log.get("key") or (0, 0, 0)),
-            "tail": tail.hex(),
+            "tail": tail.hex(), "archive_sig": archive_sig,
             "file": {"offset": int(file_slot.get("offset") or 0),
                      "key": list(file_slot.get("key") or (0, 0, 0)),
                      "tail": (file_slot.get("tail") or b"").hex()},
@@ -11743,49 +11925,44 @@ def _usage_cache_analytics_entry(realm, state):
     """analytics all-time 折叠的 JSON 形态；同上。"""
     offset = state.get("offset") or 0
     tail = state.get("tail")
-    if offset <= 0 or not isinstance(tail, bytes):
+    archive_sig = [list(item) for item in (state.get("archive_sig") or ())]
+    if (offset <= 0 and not archive_sig) or not isinstance(tail, bytes):
         return None
     record = state.get("pricing")
     if not _pricing_record_ok(record):
-        return None          # 同 snapshot：「用到的价」记录不合格就不写
+        return None
     realm_inputs = state.get("realm")
     realm_key = _realm_inputs_key(realm_inputs)
     if realm_key is None:
         return None
     if not _realm_fold_reproducible(realm_inputs[1]):
-        return None          # 同 snapshot：这次折叠的归属冷进程复现不了
+        return None
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
+            "archive_sig": archive_sig,
             "pricing": _copy_pricing_record(record), "realm_inputs": realm_key,
             "maps": _copy_analytics_all_time(state["maps"]),
             "days": _usage_cache_days_copy(state.get("days"),
                                            _copy_analytics_window_maps),
             "days_floor": state.get("days_floor"),
-            # 折过的最大 at：小时层靠它判断 until 有没有切掉桶里的行。
             "max_at": state.get("max_at") or 0,
-            # 闭窗口的边沿账（见 _closed_window_hit_record）：旧版 checkpoint
-            # 没有这两个键，采用端因此拒整份、升级后一次性重折。
             "hits": list(state["hits"]),
             "hits_overflow": bool(state["hits_overflow"])}
 
 
 def _usage_cache_series_entry(realm, state):
-    """时间序列状态的 JSON 形态；同上，只写折叠成功过的。
-
-    这一份最大（日桶 + 24 小时子桶 × 保留天数），所以深拷贝只拷桶本身，
-    credit 缓冲是 dict 列表、直接浅拷外层。分钟环再压一层：落盘用位置数组
-    而不是字典桶（见 _usage_cache_minutes_copy），满环 361 个桶也就 10KB
-    量级（本机实测每桶 52 字节），字典形状会平白多出几十 KB。
-    """
+    """时间序列状态的 JSON 形态；同上，只写折叠成功过的。"""
     offset = state.get("offset") or 0
     tail = state.get("tail")
-    if offset <= 0 or not isinstance(tail, bytes):
+    archive_sig = [list(item) for item in (state.get("archive_sig") or ())]
+    if (offset <= 0 and not archive_sig) or not isinstance(tail, bytes):
         return None
     realm_key = _realm_inputs_key(state.get("realm"))
     if realm_key is None:
         return None
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
+            "archive_sig": archive_sig,
             "realm_inputs": realm_key,
             "days": _usage_cache_days_copy(state.get("days"), _copy_series_day),
             "days_floor": state.get("days_floor"),
@@ -11793,8 +11970,6 @@ def _usage_cache_series_entry(realm, state):
             "credits": [dict(item) for item in (state.get("credits") or [])],
             "minutes": _usage_cache_minutes_copy(state.get("minutes")),
             "minutes_from": state.get("minutes_from"),
-            # 闭窗口的边沿账（见 _closed_window_hit_record）：旧版 checkpoint
-            # 没有这两个键，采用端因此拒整份、升级后一次性重折。
             "hits": list(state["hits"]),
             "hits_overflow": bool(state["hits_overflow"])}
 
@@ -11981,41 +12156,35 @@ def _usage_cache_maybe_save(kind, offset):
         # 第一个写者已经把 checkpointed 推上去，于是它多半直接返回。
         with _usage_cache_write_lock:
             now = time.time()
+            cur_archive_sig = wb_usage_gov.archive_signature(USAGE_DIR)
             with _usage_cache_lock:
                 if offset > _usage_cache_progress.get(kind, 0):
                     _usage_cache_progress[kind] = offset
+                sig_changed = (bool(cur_archive_sig)
+                               and _usage_cache_archive_sigs.get(kind) != cur_archive_sig)
                 min_bytes = _usage_cache_min_bytes()
                 min_seconds = _usage_cache_min_seconds()
                 due_kinds = [k for k in _usage_cache_progress
                              if _usage_cache_progress.get(k, 0)
                              - _usage_cache_checkpointed.get(k, 0) >= min_bytes]
-                # 计时器分支只在**确有推进**时才允许触发：进度没动时写出的
-                # 是一份与上次逐字节相同的 checkpoint，纯写放大——面板开着
-                # 就每 900s 白写一份 120KB（复现见套件 [7]）。空闲重写对
-                # 「重启后免冷扫」没有任何贡献，只有日志增长才值得落盘。
+                if sig_changed and kind not in due_kinds:
+                    due_kinds.append(kind)
                 advanced = [k for k in _usage_cache_progress
                             if _usage_cache_progress.get(k, 0)
                             > _usage_cache_checkpointed.get(k, 0)]
+                if sig_changed and kind not in advanced:
+                    advanced.append(kind)
                 if not due_kinds and (not advanced
                                       or (now - _usage_cache_last_attempt)
                                       < min_seconds):
                     return False
-                # 记「尝试」而不是「成功」：只读文件系统上失败会一直成立，
-                # 不退避的话每次刷新都去试写一遍。
                 _usage_cache_last_attempt = now
                 write_kinds = [k for k in due_kinds
                                if k == kind or k in advanced] or advanced
-            # 某一类收集不出东西（状态归零/归属不可复现）就跳过它：其余类照常
-            # 落盘，互不牵连——这是拆文件的意义所在。
             for advanced_kind in write_kinds:
                 try:
                     collected = _usage_cache_collect_kind(advanced_kind)
                     if collected is None:
-                        # 收集不到就跳过（锁被占 / 状态不可序列化）是设计，但
-                        # 必须留痕并登记补写：静默跳过会让某一类连续几天不落盘
-                        # ———现场只有 CPU 高，重启后又从旧 offset 全量重折。
-                        # 两种原因要能分开：锁被占补写能自愈，「状态不可序列化」
-                        # 补写永远治不好，排障方向完全不同。
                         _usage_cache_note_skip(
                             advanced_kind,
                             _usage_cache_collect_reason.get(advanced_kind)
@@ -12035,6 +12204,7 @@ def _usage_cache_maybe_save(kind, offset):
                 with _usage_cache_lock:
                     if done > _usage_cache_checkpointed.get(advanced_kind, 0):
                         _usage_cache_checkpointed[advanced_kind] = done
+                    _usage_cache_archive_sigs[advanced_kind] = cur_archive_sig
     except Exception as exc:
         log("usage aggregate cache write failed: %s: %s"
             % (type(exc).__name__, exc), level="WARN", tag="usage")
@@ -12190,6 +12360,29 @@ def runtime_settings_view():
             all_restriction_holds(),
         "realm_fallback_enabled":
             wb_settings.realm_fallback_enabled(ACCOUNTS_DIR),
+        "cross_realm_mode":
+            wb_settings.cross_realm_mode(ACCOUNTS_DIR),
+        "compensation_auto_claim":
+            wb_settings.compensation_auto_claim(ACCOUNTS_DIR),
+        "tap": wb_tap.get_config(ACCOUNTS_DIR),
+        "usage_rotate_max_mb":
+            wb_settings.usage_rotate_max_mb(ACCOUNTS_DIR),
+        "usage_rotate_max_days":
+            wb_settings.usage_rotate_max_days(ACCOUNTS_DIR),
+        "usage_archive_keep_days":
+            wb_settings.usage_archive_keep_days(ACCOUNTS_DIR),
+        "usage_governance":
+            wb_usage_gov.governance_status(USAGE_DIR, accounts_dir=ACCOUNTS_DIR),
+        "cost_ledger_enabled":
+            wb_settings.cost_ledger_enabled(ACCOUNTS_DIR),
+        "idle_weight_per_hour":
+            wb_settings.idle_weight_per_hour(ACCOUNTS_DIR),
+        "idle_weight_max":
+            wb_settings.idle_weight_max(ACCOUNTS_DIR),
+        "sanitize_extra_features":
+            wb_settings.sanitize_extra_features(ACCOUNTS_DIR),
+        "sanitize_extra_rewrites":
+            wb_settings.sanitize_extra_rewrites(ACCOUNTS_DIR),
         "account_max_concurrent":
             wb_settings.account_max_concurrent(ACCOUNTS_DIR),
         "account_max_concurrent_max":
@@ -14216,6 +14409,12 @@ def has_fingerprint(text, identity=True, billing=True):
         return True
     if not identity:
         return False
+    for feat in wb_settings.sanitize_extra_features(ACCOUNTS_DIR):
+        if feat.lower() in low:
+            return True
+    for old, _new in wb_settings.sanitize_extra_rewrites(ACCOUNTS_DIR):
+        if old.lower() in low:
+            return True
     # SANITIZE_FEATURES 只登记了首字母大写的 "You are Claude Code"；这里用
     # 小写字面量补齐大小写混排的 system 文本，命中后才走 sanitize_text 的正则。
     if SANITIZE_CLAUDE_CODE_LOWER in low:
@@ -14360,6 +14559,11 @@ def sanitize_text(text, identity=True, billing=True):
         text = SANITIZE_DSH_FILEREF_RE.sub(SANITIZE_DSH_FILEREF_REPLACEMENT, text)
         # 品牌词缩减放在最后：GUI 规则还认全名，先让它匹配原文。
         text = SANITIZE_BRAND_RE.sub(SANITIZE_BRAND_REPLACEMENT, text)
+        for old, new in wb_settings.sanitize_extra_rewrites(ACCOUNTS_DIR):
+            if old.lower() in text.lower():
+                text = re.compile(re.escape(old), re.IGNORECASE).sub(
+                    lambda _m, r=new: r, text
+                )
     for old, new in SANITIZE_REWRITES:
         text = text.replace(old, new)
     if billing:
@@ -16904,14 +17108,29 @@ def reset_switch_counter(account, model):
     _SWITCH_LOG.pop((account.uid, model), None)
 
 
+def _is_multi_realm(realm):
+    return isinstance(realm, (tuple, list, set, frozenset))
+
+
+def _realm_matches(account_realm, target_realm):
+    if _is_multi_realm(target_realm):
+        return account_realm in target_realm
+    return account_realm == target_realm
+
+
 def retry_after_seconds(model, realm):
     """Shortest wait until any account of this realm can serve `model` again."""
     if not POOL:
         return 60
     texts, _ = _ensure_pools()
     accounts = texts.accounts() if texts else list(POOL.accounts)
-    waits = [a.throttle_wait(model=model) for a in accounts
-             if a.realm == realm and a.enabled and a.access_token]
+    if _is_multi_realm(realm):
+        waits = [a.throttle_wait(model=intl_model_alias(model, a.realm))
+                 for a in accounts
+                 if a.realm in realm and a.enabled and a.access_token]
+    else:
+        waits = [a.throttle_wait(model=model) for a in accounts
+                 if a.realm == realm and a.enabled and a.access_token]
     active = [w for w in waits if w > 0]
     return int(min(active)) if active else 60
 
@@ -16926,12 +17145,14 @@ def realm_model_throttled(realm, model):
     if not POOL:
         return (False, 0)
     existing = [a for a in POOL.accounts
-                if a.realm == realm and a.enabled and a.access_token]
+                if _realm_matches(a.realm, realm) and a.enabled and a.access_token]
     if not existing:
         return (False, 0)
     waits = []
+    multi = _is_multi_realm(realm)
     for a in existing:
-        wait = getattr(a, "model_cooldowns", {}).get(model, 0.0) - time.time()
+        eff_model = intl_model_alias(model, a.realm) if multi else model
+        wait = getattr(a, "model_cooldowns", {}).get(eff_model, 0.0) - time.time()
         waits.append(max(0.0, wait))
     if waits and all(w > 0 for w in waits):
         return (True, int(min(waits)))
@@ -17986,8 +18207,11 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         POOL.apply_remaining_weights(
             remaining_schedule_weights() if remaining_priority_enabled() else None)
     realm = target_realm or detect_model_realm(payload.get("model")) or CURRENT_REALM
+    multi_realm = _is_multi_realm(realm)
+    realms = tuple(realm) if multi_realm else (realm,)
     requested_model = str(payload.get("model") or "")
-    model = intl_model_alias(requested_model, realm)
+    model = requested_model if multi_realm else intl_model_alias(requested_model, realm)
+    model_resolver = (lambda acc: intl_model_alias(requested_model, acc.realm)) if multi_realm else None
     texts, _ = _ensure_pools()
     pinned = pin_account if pin_account is not None else pinned_account()
     if pinned is not None:
@@ -18002,29 +18226,39 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             raise PinnedAccountError(
                 403, "pinned account '%s' is not allowed by this API key"
                 % pinned_ref(), pinned.uid)
-        if pinned.realm != realm:
+        if not _realm_matches(pinned.realm, realm):
             raise PinnedAccountError(
                 409, "pinned account '%s' belongs to realm %s, request targets %s"
                 % (pinned_ref(), pinned.realm, realm), pinned.uid)
-        if not pinned.ready(model=model):
+        pinned_model = intl_model_alias(requested_model, pinned.realm)
+        if not pinned.ready(model=pinned_model):
             raise PinnedAccountError(
                 503, "pinned account '%s' is not usable right now: %s"
-                % (pinned_ref(), pinned.unavailable_reason(model)), pinned.uid)
+                % (pinned_ref(), pinned.unavailable_reason(pinned_model)), pinned.uid)
     # 连坐保护：同一区域刚有账号被上游封禁，整池暂停派发。这里直接快速
     # 失败、一个上游请求都不发——继续打只会把同一台设备上的其他账号也送走。
-    hold = restriction_hold_remaining(realm)
-    if hold > 0:
-        raise RateLimited(None, "upstream account restriction in effect",
-                          wait=int(hold) + 1,
-                          message=restriction_hold_message(realm, hold),
-                          reset_at=time.time() + int(hold) + 1)
+    if multi_realm:
+        held_realms = [(r, restriction_hold_remaining(r)) for r in realms]
+        if held_realms and all(h > 0 for _, h in held_realms):
+            held_r, hold = min(held_realms, key=lambda item: item[1])
+            raise RateLimited(None, "upstream account restriction in effect",
+                              wait=int(hold) + 1,
+                              message=restriction_hold_message(held_r, hold),
+                              reset_at=time.time() + int(hold) + 1)
+    else:
+        hold = restriction_hold_remaining(realm)
+        if hold > 0:
+            raise RateLimited(None, "upstream account restriction in effect",
+                              wait=int(hold) + 1,
+                              message=restriction_hold_message(realm, hold),
+                              reset_at=time.time() + int(hold) + 1)
     # 复用调用方已建好的 body：/v1/chat/completions 在进这里之前已经 build 过
     # 一次（那次的产物只用于一行日志和 prompt_fingerprint），此前这里会为同一
     # 个 payload 再建一遍，大请求实测白付 ~13.6ms/请求。403 降级重试时仍按
     # payload 重建（degrade 会切换 prompt 模式，必须拿到新 body）。
     upstream_body = (prebuilt_body if prebuilt_body is not None
                      else build_upstream_body(payload))
-    if upstream_body.get("model") != model:
+    if not multi_realm and upstream_body.get("model") != model:
         # prebuilt_body is built from the client payload before open_upstream
         # is called. Copy before changing it so callers can safely reuse their
         # object across retries, and so the client-visible model never changes.
@@ -18050,11 +18284,13 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # count_ready signature for the unrestricted path.
     if texts is None:
         ready_total = 1
-    elif allowed_accounts is not None:
-        ready_total = texts.count_ready(realm, model=model,
-                                        allowed=allowed_accounts)
     else:
-        ready_total = texts.count_ready(realm, model=model)
+        cr_kwargs = {"model": model}
+        if allowed_accounts is not None:
+            cr_kwargs["allowed"] = allowed_accounts
+        if model_resolver is not None:
+            cr_kwargs["model_resolver"] = model_resolver
+        ready_total = texts.count_ready(realm, **cr_kwargs)
     total = 1 if pinned is not None else max(1, ready_total)
     tried = set()
     # 这一轮请求已经记过账的账号：重试轮（transient_hits 后 tried.clear() 整池
@@ -18159,6 +18395,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                           exclude=exclude, model=model, page=affinity_page)
             if allowed_accounts is not None:
                 kwargs["allowed"] = allowed_accounts
+            if model_resolver is not None:
+                kwargs["model_resolver"] = model_resolver
             candidate = texts.pick_for_session(**kwargs) if texts else None
             if candidate is None:
                 return None
@@ -18220,14 +18458,16 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             account = pick_account()
         if account is None:
             break
-        if account.realm != realm:
+        if not _realm_matches(account.realm, realm):
             if session_key and POOL: POOL.affinity.demote(session_key, account.uid)
             account_slot_release(account)
             continue
         tried.add(account.uid)
         last_uid = account.uid
         slot_held = account
-        cfg = wb_accounts.get_realm_config(account.realm)
+        attempt_realm = account.realm
+        attempt_model = intl_model_alias(requested_model, attempt_realm)
+        cfg = wb_accounts.get_realm_config(attempt_realm)
         chat_path = CHAT_CONSOLE_PATH if console_fallback else CHAT_PATH
         chat_url = account.chat_base_url() + chat_path
         # The cache key is account scoped, so it is rebuilt per candidate rather
@@ -18237,29 +18477,21 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             attempt_body = inject_prompt_cache_key(upstream_body, account.uid, session_key)
         else:
             attempt_body = upstream_body
-        if account.realm == "cn" and isinstance(attempt_body.get("tools"), list):
+        if attempt_body.get("model") != attempt_model:
+            attempt_body = dict(attempt_body)
+            attempt_body["model"] = attempt_model
+        if attempt_realm == "cn" and isinstance(attempt_body.get("tools"), list):
             attempt_body = dict(attempt_body)
             attempt_body["tools"] = [dict(tool, function=dict(tool["function"]))
                                      if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
                                      else tool for tool in attempt_body["tools"]]
             inline_kimi_tool_schemas(attempt_body)
-        # 官方 CLI 的 chat 请求体（见 wb_identity）：gzip（RequestBodyGzip=true，
-        # 带 Content-Encoding: gzip）+ 注入 cache_retention=long；Responses API
-        # 的字段 / 客户端 metadata 不带。VSCode 官方主 chat 也默认 gzip
-        # （RequestBodyGzip=true → executeByMode → createCustomFetch 压缩）。
         cli_identity = account.is_cli_identity()
         vscode_identity = account.product == wb_identity.PRODUCT_VSCODE
         if cli_identity:
             attempt_body = {k: v for k, v in attempt_body.items()
                             if k not in wb_identity.CLI_BODY_DROP_FIELDS}
             attempt_body["cache_retention"] = wb_identity.CLI_CACHE_RETENTION
-        # 会话头族（X-Conversation-ID / -Request-ID）的语义见 wb_identity：桌面端
-        # 官方客户端同一会话复用同一个 id：桌面端 / CLI 按 (账号, 会话键) 稳定
-        # 派生（#448），客户端没给会话键时保持每请求新生成；VSCode 按官方
-        # BaseAgent 的 32hex 形态每请求新生成，并带 X-Model-ID。
-        # 缺了这套头上游的渠道校验会回 400 / code 11-128（conversation id
-        # missing）。跨账号重试时按账号各自派生，不会把两个号串到同一个会话上。
-        # 重试换号时 session_key / turn_request_id / vscode_conversation_id 都不变。
         if account.product == wb_identity.PRODUCT_VSCODE:
             conv_id = vscode_conversation_id
         elif session_key:
@@ -18268,7 +18500,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             conv_id = None
         req_headers = account.headers(
             purpose="chat", session_key=session_key,
-            turn_request_id=turn_request_id, model=model,
+            turn_request_id=turn_request_id, model=attempt_model,
             conversation_id=conv_id)
         if (account.product == wb_identity.PRODUCT_DESKTOP
                 and wb_identity.desktop_chat_compat_enabled(getattr(account, "accounts_dir", None))):
@@ -18282,44 +18514,41 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         req = urllib.request.Request(chat_url, data=attempt_data, method="POST",
                                      headers=req_headers)
         req.wb_exact_headers = list(req_headers.items())
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
         try:
             resp = wb_accounts.urlopen(req, timeout=header_timeout,
                                        proxy=account.proxy)
             _apply_stream_idle_timeout(resp, idle_timeout)
-            account.note_success(model=model)
+            account.note_success(model=attempt_model)
             if egress_backoff and not defer_egress_success:
-                # This outbound path just served a request, so its transient
-                # streak is over (same rule as the account's note_success).
-                # Callers that read the body afterwards defer this to the end
-                # of the read: a stream that dies mid-body is not a success.
                 wb_egress.note_success(
                     wb_upstream_pool.egress_key(chat_url, account.proxy))
-            reset_switch_counter(account, model)
-            # 名额交给响应对象：它一直占到上游 body 读完/关掉为止（流式回复拿到
-            # 头之后还要读几十秒，那段时间上游仍算这个账号在跑）。绑定后本地
-            # 标记置空，循环开头就不会再重复归还。
+            reset_switch_counter(account, attempt_model)
             bind_account_slot_to_response(resp, account)
             try:
                 resp._wb_account_uid = account.uid
             except Exception:
                 pass
-            if model != requested_model:
+            if attempt_model != requested_model:
                 try:
-                    resp._wb_billed_model = model
+                    resp._wb_billed_model = attempt_model
+                except Exception:
+                    pass
+            if tap_on:
+                try:
+                    resp._wb_tap_outbound = (dict(req_headers), attempt_body)
                 except Exception:
                     pass
             slot_held = None
-            # The third element is the reasoning effort this request ran at: the
-            # body is rebuilt per attempt, but the effort is a property of the
-            # model and the request, and the callers record it on the usage row.
-            return resp, account, upstream_effort_of(upstream_body, model)
+            return resp, account, upstream_effort_of(attempt_body, attempt_model)
         except urllib.error.HTTPError as exc:
-            # 归因（#743）：所有 HTTPError 分支共用，exit 的 raise 路径也能
-            # 带回实际账号与出口；400 分支因此不再需要单独补一次。
             try:
                 exc.account_uid = account.uid
+                exc.realm = attempt_realm
                 exc.proxy_slot = account.proxy_slot
                 exc.proxy_exit = egress_exit(account.proxy)
+                if tap_on:
+                    exc._wb_tap_outbound = (dict(req_headers), attempt_body)
                 if dump_11_128_mode():
                     exc.wb_outbound_body = attempt_data
                     exc.wb_outbound_encoding = (
@@ -18353,69 +18582,40 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     last_429 = exc
                     last_429_detail = detail
                     continue
-                # No reset clock, so nothing here says whether the limit is on
-                # the credential or on one model. For a recognised soft-limit
-                # shape the repetition is the evidence: the window goes on this
-                # model and grows on the short ladder (60s up to 10m) instead of
-                # the credential's 600s -> 2h one. An unrecognised body gets the
-                # same 60s on one model, with no streak at all.
                 wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
                 if reset_at is None and rate_limit_is_soft_shape(detail):
-                    wait = account.note_unscoped_rate(model)
+                    wait = account.note_unscoped_rate(attempt_model)
                     log("account %s: unscoped 429, parking '%s' for %.0fs "
                         "(unscoped streak %d)"
-                        % (account.uid[:8], model, wait, account.unscoped_streak))
-                # Model-scoped: only this model is throttled for this account,
-                # so sibling models stay serviceable on the same credential.
-                account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
+                        % (account.uid[:8], attempt_model, wait, account.unscoped_streak))
+                account.note_error("HTTP 429 (model throttled)", model=attempt_model, until=reset_at,
                                    cooldown=wait, detail=detail)
-                # 除了记冷却，还要把重置时刻交给后台探针：到点主动发一个最小
-                # 请求，把新一轮窗口的计时起点钉在那一刻（窗口按首次请求起算）。
-                #
-                # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的 429
-                # 即使带重置墙钟也不构成额度判定。这个事实跟窗口一起落盘，
-                # 于是**任何模型**（含国内版按积分计费的 deepseek-v4.1-flash）
-                # 都能保住"配额用尽 + 撞线时刻"，面板不会把它误写成一次临时
-                # 限流（issue #668）。凭证档的 model_caps 仍只覆盖免费模型：
-                # 那是限额联动的范围，与"这是不是配额用尽"是两件事。
                 is_cap = rate_limit_is_cap(detail)
                 cap_at = time.time() if is_cap else 0.0
                 if is_cap:
-                    account.model_cap_marks[model] = cap_at
-                schedule_window_probe(account, model, reset_at, cap=is_cap,
+                    account.model_cap_marks[attempt_model] = cap_at
+                schedule_window_probe(account, attempt_model, reset_at, cap=is_cap,
                                       cap_at=cap_at)
                 if reset_at:
-                    # A cap with a reset clock is the one observable moment the
-                    # window budget can be measured from; the usage rows alone
-                    # lose it (only the last account of a retry batch keeps its
-                    # attribution). See note_limit_event().
-                    note_limit_event(account, model, reset_at)
-                    # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的
-                    # 429 即使带重置墙钟也不构成额度判定，不记 cap、不写盘。
-                    # 记录范围（免费模型）由 note_model_cap 把守——范围外的
-                    # 模型返回 False，重启后自动放开，不参与持久化禁用。
+                    note_limit_event(account, attempt_model, reset_at)
                     if is_cap:
                         try:
-                            if account.note_model_cap(model, reset_at):
-                                _save_account_caps(account, model, reset_at)
+                            if account.note_model_cap(attempt_model, reset_at):
+                                _save_account_caps(account, attempt_model, reset_at)
                         except Exception as exc:
                             log("account %s: model cap not persisted: %s"
                                 % (account.uid[:8], exc))
-                if auto_switch and _try_switch_product(account, model):
-                    # 换了身分就等于换了一条配额线：要把它从「已试过」拿掉，
-                    # 并清掉刚刚记下的模型冷却，否则下一轮回圈会找不到帐号。
-                    # keep_caps：6004 的禁用（仍在恢复期内）跨身分成立，不能
-                    # 被这次清理带走——真机实测它会让 6004 之后账号立刻又可用。
+                if auto_switch and _try_switch_product(account, attempt_model):
                     tried.discard(account.uid)
                     try:
-                        account.clear_error(model=model, keep_caps=True)
+                        account.clear_error(model=attempt_model, keep_caps=True)
                     except Exception:
                         pass
                     if session_key and POOL:
                         POOL.affinity.demote(session_key, account.uid)
                     continue
                 log("account %s throttled on '%s' (429), retry in %ds"
-                    % (account.uid[:8], model, int(wait)))
+                    % (account.uid[:8], attempt_model, int(wait)))
                 if session_key and POOL:
                     POOL.affinity.demote(session_key, account.uid)
                 last_error = exc
@@ -18427,11 +18627,6 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     detail = read_http_error(exc, 600).decode("utf-8", "replace")
                 except Exception:
                     detail = ""
-                # 先分流：上游账号封禁（code 11140「账号存在异常行为，已被限制
-                # 使用」）是账号级的坏，降级提示词救不了。处置按社区复盘的红线
-                # 走：冷却这个账号（持久化）、记一次连坐事件，然后**停手**——
-                # 不再把同一条请求换到下一个号上继续打（默认，见
-                # RESTRICTED_403_ROTATE_MAX）。
                 if restriction_is_account_level(detail):
                     account.note_restricted(detail=detail)
                     _persist_restriction(account)
@@ -18442,20 +18637,11 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         POOL.affinity.demote(session_key, account.uid)
                     last_error = exc
                     last_403_detail = detail
-                    note_account_restriction(realm, account.uid)
-                    # 红线：解封前不换号继续打同一台设备。默认把原因交给客户端
-                    # 就停手，下一次请求自然会落到别的账号；不再把同一条请求
-                    # 原样复制到池里每个账号——那正是「一封全封」的放大器。
-                    # 需要旧行为（透明换号）时把 WB_RESTRICTED_403_ROTATE_MAX
-                    # 调大即可。
+                    note_account_restriction(attempt_realm, account.uid)
                     if restricted_rotations >= RESTRICTED_403_ROTATE_MAX:
                         break
                     restricted_rotations += 1
                     continue
-                # Panel degrade.go: a content rejection in passthrough/append
-                # mode is usually a system-prompt fingerprint false positive.
-                # Switch to the minimal neutral prompt until next 00:00 CST
-                # and retry this turn once; custom mode opted out.
                 if (not degraded_retried
                         and prompt_mode_config().get("mode") in ("passthrough", "append")):
                     PROMPT_DEGRADE.trigger()
@@ -18464,7 +18650,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     tried.discard(account.uid)
                     log("upstream 403 (content review) -> degraded prompt retry")
                     continue
-                log("upstream 403 for '%s' (content review), passing through" % model)
+                log("upstream 403 for '%s' (content review), passing through" % attempt_model)
                 if session_key and POOL:
                     POOL.affinity.demote(session_key, account.uid)
                 last_error = exc
@@ -18551,22 +18737,14 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     # stop rotating and hand the upstream body back unchanged.
                     log("upstream %s for '%s' (code %s, model-scoped); "
                         "not charging the account"
-                        % (exc.code, model, code))
+                        % (exc.code, attempt_model, code))
                     last_error = exc
                     break
-                # 一切服务端 5xx（含上游自定义的 550 这类）都按瞬时故障轮转，
-                # 不在已知清单里的也不能把错误原样甩回客户端——换号是默认，
-                # 全试完才交出去。
                 transient_hits += 1
                 if egress_backoff and exc.code in (502, 503, 504):
-                    # Gateway-side blips (502/503/504) say the path is unhappy,
-                    # not the credential: charge the egress and back off for
-                    # seconds (issue #271). 500 stays on the account - it can be
-                    # a real fault tied to this credential and needs another look
-                    # before it is moved off the breaker.
                     wait = charge_egress(chat_url, account.proxy)
                     log("upstream %s for '%s', backing off the egress %.1fs"
-                        % (exc.code, model, wait))
+                        % (exc.code, attempt_model, wait))
                     if session_key and POOL:
                         POOL.affinity.demote(session_key, account.uid)
                     last_error = exc
@@ -18574,7 +18752,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     continue
                 charge_account(account, "HTTP %d" % exc.code, unknown=False)
                 log("upstream %s for '%s' (code %s), retrying (fails=%d)"
-                    % (exc.code, model, code if code is not None else "-",
+                    % (exc.code, attempt_model, code if code is not None else "-",
                        account.fails))
                 if session_key and POOL:
                     POOL.affinity.demote(session_key, account.uid)
@@ -18596,9 +18774,6 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             if session_key and POOL:
                 POOL.affinity.demote(session_key, account.uid)
             if looks_like_local_network(exc):
-                # 本机没网：不记账。账号没发出去一个字节，这笔不该算它的；
-                # 断网期间每次都记的话，网络一恢复池子里全是冷却中的账号。
-                # 也不能只 break——网络抖动几秒很常见，先原地重试几轮。
                 local_net_hits += 1
                 if local_net_hits == 1:
                     log("local network looks down (%s); not charging any account"
@@ -18609,34 +18784,23 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             if is_transient(exc):
                 transient_hits += 1
                 if egress_backoff:
-                    # A transport blip is the path's problem, not the account's:
-                    # charge the egress and back off for seconds (issue #271).
-                    # The account's fails/degrade counters are left alone, so a
-                    # few seconds of flakiness no longer parks healthy accounts.
                     wait = charge_egress(chat_url, account.proxy)
                     log("account %s: upstream connection hiccup for '%s' (%s), "
                         "backing off the egress %.1fs"
-                        % (account.uid[:8], model, exc_detail(exc), wait))
+                        % (account.uid[:8], attempt_model, exc_detail(exc), wait))
                     last_error = exc
                     time.sleep(min(wait, EGRESS_SLEEP_MAX))
                     continue
                 charge_account(account, "connection: %s" % exc_detail(exc, 120),
                                unknown=True)
-                # 带上 UID：这一行同时是一次扣分（连续 3 次就把账号熔断 30
-                # 分钟），不写清楚是谁挨的这一下，事后只能看着一串 hiccup 猜
-                # 是哪几个账号被关掉、池子为什么突然空了。
                 log("account %s: upstream connection hiccup for '%s' (%s), "
                     "retrying (degrade=%d)"
-                    % (account.uid[:8], model, exc_detail(exc), account.degrade_count))
+                    % (account.uid[:8], attempt_model, exc_detail(exc), account.degrade_count))
                 last_error = exc
                 time.sleep(min(0.6 * transient_hits, 2.0))
                 continue
             charge_account(account, str(exc)[:120], unknown=True)
             account.note_error(str(exc)[:120], cooldown=60, single_account=(total <= 1))
-            # 这一类失败以前是静默的：账号被记一笔 + 冷却 3/60 秒，日志里一个字
-            # 都没有。于是「账号不断冷却、可面板测试又是绿的」在生产上只能靠猜
-            # ——池子空了的报错只说得清「谁在冷却」，说不清「是谁把它记成冷却的」。
-            # 把 uid、异常原文与刚设的冷却时长打出来，下次对上号就能直接定位。
             log("account %s: %s, cooling %.0fs (fails=%d, ready=%d)"
                 % (account.uid[:8], exc_detail(exc, 160),
                    3.0 if total <= 1 else 60.0, account.fails, total))
@@ -18648,44 +18812,41 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         account_slot_release(slot_held)
         slot_held = None
     if last_error is not None:
-        # Carry the account that produced the failure out to the caller, so
-        # the error row can name it even though the local variable that would
-        # have held it was never assigned in the caller.
         try:
             last_error.account_uid = last_uid
         except Exception:
             pass
+        outbound_snap = getattr(last_error, "_wb_tap_outbound", None) if wb_tap.is_enabled(ACCOUNTS_DIR) else None
         if wb_accounts.is_tls_verify_error(last_error):
             exc = wb_accounts.TLSVerifyError(
                 wb_accounts.tls_verify_hint(last_error))
             exc.account_uid = last_uid
+            if outbound_snap is not None:
+                exc._wb_tap_outbound = outbound_snap
             raise exc
         if looks_like_local_network(last_error):
-            # 最后一笔就是本机网络的问题：按「本机网络不可用」上报，不要报成
-            # 「上游不可达」——后者会让人去查上游/账号，而真正要查的是本机。
             exc = LocalNetworkError(exc_detail(last_error))
             exc.account_uid = last_uid
+            if outbound_snap is not None:
+                exc._wb_tap_outbound = outbound_snap
             raise exc
         if last_429 is not None:
-            # `retry_after_seconds` 是全池**最短**的冷却窗口——客户端真正能再次
-            # 得到服务的时刻；`last_429_detail` 却只是**最后一个**失败账号的
-            # 正文。两者来自不同的窗口：别的账号 60 秒后就绪、最后一个撞墙的
-            # 账号回了个 1 小时后的墙钟，照抄墙钟就会让客户端对着「其实马上
-            # 能用」的池子睡上一小时。这里只以池窗口为准。
             wait = retry_after_seconds(model, realm)
             exc = RateLimited(last_429, last_429_detail, wait=wait,
                               reset_at=time.time() + wait)
             exc.account_uid = last_uid
+            if outbound_snap is not None:
+                exc._wb_tap_outbound = outbound_snap
             raise exc
         if last_403_detail:
             exc = ContentRejected(last_error, last_403_detail)
             exc.account_uid = last_uid
+            if outbound_snap is not None:
+                exc._wb_tap_outbound = outbound_snap
             raise exc
         raise last_error
     throttled, wait = realm_model_throttled(realm, model)
     if throttled:
-        # 说清在等什么、等多久：客户端看到 "usage exceeds frequency limit"
-        # 时不知道是哪个模型、还有多久能好，于是照旧立刻重试（issue #665）。
         reason = ("every usable account in realm '%s' is cooling the upstream %s "
                   "window; the pool resumes in %ds" % (realm, model, wait))
         raise RateLimited(None, "usage exceeds frequency limit", wait=wait,
@@ -18693,37 +18854,39 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     texts, _ = _ensure_pools()
     text_accounts = texts.accounts() if texts else (POOL.accounts if POOL else [])
     enabled = [a for a in text_accounts
-               if a.realm == realm and a.enabled and a.access_token] if POOL else []
+               if _realm_matches(a.realm, realm) and a.enabled and a.access_token] if POOL else []
     candidates = [a for a in enabled
                   if allowed_accounts is None or a.uid in allowed_accounts]
     if candidates and all(a.daily_limit_blocked() for a in candidates):
+        eff_r = "intl" if multi_realm else realm
         reason = ("every usable account reached today's token limit (%s per "
                   "account); the pool resumes after local midnight"
-                  % wb_settings.daily_token_limit(ACCOUNTS_DIR, realm))
+                  % wb_settings.daily_token_limit(ACCOUNTS_DIR, eff_r))
         midnight = seconds_until_local_midnight()
         raise RateLimited(None, reason, wait=midnight, message=reason,
                           reset_at=time.time() + midnight)
     if (candidates and model
-            and all(a.credit_limit_blocked(model) for a in candidates)):
+            and all(a.credit_limit_blocked(intl_model_alias(requested_model, a.realm) if multi_realm else model)
+                    for a in candidates)):
+        eff_r = "intl" if multi_realm else realm
         reason = ("every usable account reached today's credit limit (%s per "
                   "account); paid models resume after local midnight, free "
                   "models keep working"
-                  % wb_settings.daily_credit_limit(ACCOUNTS_DIR, realm))
+                  % wb_settings.daily_credit_limit(ACCOUNTS_DIR, eff_r))
         midnight = seconds_until_local_midnight()
         raise RateLimited(None, reason, wait=midnight, message=reason,
                           reset_at=time.time() + midnight)
     if (candidates and model
-            and all(a.model_token_limit_blocked(model) for a in candidates)):
+            and all(a.model_token_limit_blocked(intl_model_alias(requested_model, a.realm) if multi_realm else model)
+                    for a in candidates)):
+        eff_r = "intl" if multi_realm else realm
         reason = ("every usable account reached today's token limit for %s "
                   "(%s per account); the model resumes after local midnight"
-                  % (model, wb_settings.model_daily_token_limit(ACCOUNTS_DIR, realm)))
+                  % (model, wb_settings.model_daily_token_limit(ACCOUNTS_DIR, eff_r)))
         midnight = seconds_until_local_midnight()
         raise RateLimited(None, reason, wait=midnight, message=reason,
                           reset_at=time.time() + midnight)
     if busy and last_error is None:
-        # 名额全满：账号本身完全健康，只是每个都在跑别的请求。必须报得比
-        # 「全部停用/冷却/过期」清楚——否则排查的人会去看账号状态，而真正
-        # 要做的只是等一两秒重发（或把上限调大）。
         limit = wb_settings.account_max_concurrent(ACCOUNTS_DIR)
         reason = ("every usable account is already serving %d concurrent "
                   "request(s) (account_max_concurrent=%d); retry shortly or "
@@ -18731,12 +18894,11 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         raise RateLimited(None, reason, wait=1, message=reason,
                           reset_at=time.time() + 1)
     if (model and candidates
-            and all(a.blocked_by_model_cooldown(model) for a in candidates)):
-        # 全部候选都只差"这个模型的上游窗口恢复"：这是**等待**，不是故障。
-        # 503 + "去面板加号" 解决不了上游配额，只会让客户端立刻重试（真机
-        # 实测 24ms 一轮、3 分钟 12 次）；429 + Retry-After 才会让客户端等到
-        # 恢复时刻（issue #665）。
-        until = min(a.model_cooldown_until(model) for a in candidates)
+            and all(a.blocked_by_model_cooldown(intl_model_alias(requested_model, a.realm) if multi_realm else model)
+                    for a in candidates)):
+        until = min(
+            a.model_cooldown_until(intl_model_alias(requested_model, a.realm) if multi_realm else model)
+            for a in candidates)
         wait = max(1, int(until - time.time()))
         reason = ("every candidate account is waiting for the upstream %s window "
                   "to reset (%d account(s), earliest reset in %ds); the pool is "
@@ -18796,27 +18958,28 @@ def realm_fallback_target(realm, model):
 
 
 def open_upstream_with_fallback(payload, session_key=None, target_realm=None,
-                                allow_realm_fallback=True, **kwargs):
-    """open_upstream()，外围加一次「国际版限流 → 国内版」的回退。
-
-    只在两条失败上回退：
-      * `RateLimited` —— 上游 429、24h 额度窗口用满（code 6004）、网关本地合成
-        的「所有账号都在冷却该模型」。共同点是**这条出口的配额线暂时走不通**；
-      * `no usable account` 的 RuntimeError —— 该出口的账号全部停用/过期/熔断，
-        池子空了。
-
-    别的失败照原样抛出。403 11140（账号被上游封禁）尤其不能跨出口重打：
-    项目对它有一条红线（见 RESTRICTED_403_ROTATE_MAX 附近），换出口继续打同一台
-    设备正是它要防的那件事。pinned / 参数错误更不是换出口能修的。
-
-    `allow_realm_fallback=False` 表示这次请求的出口是**显式指定**的（Key 绑定了
-    realm，或客户端带了 X-Realm / ?realm=）：那是运营者写下来的意图，兜底不该
-    越过它。
-    """
+                                allow_realm_fallback=True,
+                                cross_realm_mode=None, **kwargs):
+    """open_upstream() with optional ``cn_first`` overflow or one-way ``intl -> cn`` fallback."""
     realm = target_realm or detect_model_realm(payload.get("model")) or CURRENT_REALM
+    if cross_realm_mode == "cn_first" and not _is_multi_realm(realm):
+        try:
+            return open_upstream(payload, session_key=session_key,
+                                 target_realm="cn", **kwargs)
+        except RateLimited as exc:
+            detail = getattr(exc, "detail", "") or getattr(exc, "message", "") or str(exc)
+            log("cross-realm cn_first: cn cannot serve '%s' (%s), overflowing to intl"
+                % (payload.get("model") or "-", detail[:120]))
+        except RuntimeError as exc:
+            if not str(exc).startswith("no usable account"):
+                raise
+            log("cross-realm cn_first: cn cannot serve '%s' (%s), overflowing to intl"
+                % (payload.get("model") or "-", str(exc)[:120]))
+        return open_upstream(payload, session_key=session_key,
+                             target_realm="intl", **kwargs)
 
     def _backup_or_raise(exc):
-        if not allow_realm_fallback or not realm_fallback_enabled():
+        if _is_multi_realm(realm) or not allow_realm_fallback or not realm_fallback_enabled():
             raise exc
         backup = realm_fallback_target(realm, payload.get("model"))
         if not backup:
@@ -18836,41 +18999,29 @@ def open_upstream_with_fallback(payload, session_key=None, target_realm=None,
         if not str(exc).startswith("no usable account"):
             raise
         backup = _backup_or_raise(exc)
-    # 第二次尝试的失败原样抛出：两边都限流时，客户端该等多久由**国内版**给出的
-    # 重置时钟决定，那比国际版那条更接近「下一次能成」的时刻。
     return open_upstream(payload, session_key=session_key,
                          target_realm=backup, **kwargs)
 
 def pool_unavailable_detail(realm, model=None, allowed_accounts=None):
-    """把该区域每个账号不可用的原因拼成一句，附在「没有可用账号」后面。
-
-    这句话以前只列了四种可能（停用 / 冷却 / 过期 / 日限额），而 v1.6.16 之后
-    账号还会被熔断与降权窗口挡住——恰好这两种一个字都没提。于是生产上出现过
-    一场很难解释的报错：上游成片丢连接，几个账号各连踩 3 次触发 30 分钟熔断，
-    池子瞬间空掉、请求 11ms 就回 503，而看板上那些账号仍然显示「可用」，
-    排查的人只能对着「明明有 9 个账号」的池子猜。
-
-    这里不改变判定，只把判定结果说出来：每个不可用账号「八位 UID + 原因」。
-
-    `allowed_accounts` 给定时只列**真正参与本次派发**的账号：API Key 可以
-    绑定账号，绑定之外的号再健康也轮不到。把它们列进来只会把排查的人引去
-    看整个区域——真机上就是这样：Key 绑的 2 个号在冷却，报错却列了全区 4 个
-    在冷却的号，而 2 个健康的号（没绑这个 Key）一个字都没提（issue #665）。
-    """
+    """把该区域每个账号不可用的原因拼成一句，附在「没有可用账号」后面。"""
     texts, _ = _ensure_pools()
     if texts is None:
         return ""
-    accounts = [a for a in texts.accounts() if a.realm == realm]
+    multi = _is_multi_realm(realm)
+    accounts = [a for a in texts.accounts() if _realm_matches(a.realm, realm)]
     if allowed_accounts is not None:
         accounts = [a for a in accounts if a.uid in allowed_accounts]
     if not accounts:
         if allowed_accounts is not None:
-            return "；本 Key 绑定的账号都不在 %s 区" % realm
+            return "；本 Key 绑定的账号都不在 %s 区" % (
+                "+".join(realm) if multi else realm)
         return "；该区域没有任何账号"
     reasons = []
     for account in accounts:
         try:
-            reason = account.unavailable_reason(model=model)
+            eff_model = (intl_model_alias(model, account.realm)
+                         if (multi and model) else model)
+            reason = account.unavailable_reason(model=eff_model)
         except Exception:
             reason = ""
         if reason:
@@ -19172,10 +19323,13 @@ def iter_sse_lines(source, block_size=SSE_READ_BLOCK, before_read=None):
     立刻产出——延迟与逐块写完全一样，只是不再一个 chunk 一次 sendall。
     """
     read1 = getattr(source, "read1", None)
+    raw_tap = getattr(source, "_wb_tap_raw", None)
     if read1 is None:
         for line in source:
             if before_read is not None:
                 before_read()
+            if raw_tap is not None:
+                raw_tap.feed(line.decode("utf-8", "replace") if isinstance(line, bytes) else str(line))
             yield line
         return
     buf = b""
@@ -19184,10 +19338,6 @@ def iter_sse_lines(source, block_size=SSE_READ_BLOCK, before_read=None):
             before_read()
         chunk = read1(block_size)
         if not chunk:
-            # http.client.read1() returns b"" when the peer closes early and
-            # does not raise for a Content-Length response; without this check
-            # a truncated stream looks like a clean EOF and the retry path in
-            # _chat_stream_response never sees it (issue #522).
             remaining = getattr(source, "length", 0) or 0
             if remaining > 0:
                 raise http.client.IncompleteRead(b"", remaining)
@@ -19197,9 +19347,13 @@ def iter_sse_lines(source, block_size=SSE_READ_BLOCK, before_read=None):
             continue
         head, _, buf = buf.rpartition(b"\n")
         for line in head.split(b"\n"):
-            yield line + b"\n"
+            out_line = line + b"\n"
+            if raw_tap is not None:
+                raw_tap.feed(out_line.decode("utf-8", "replace"))
+            yield out_line
     if buf:
-        # 上游没以换行收尾时，最后一行照旧要交出去（迭代 response 也是这个形状）。
+        if raw_tap is not None:
+            raw_tap.feed(buf.decode("utf-8", "replace"))
         yield buf
 
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -22083,7 +22237,8 @@ def _release_key_slot(key_entry):
 BODYLESS_PANEL_POSTS = ("/console/toggle", "/shutdown", "/updates/check",
                         "/updates/install", "/quota-scan/run",
                         "/settings/restriction/reset",
-                        "/settings/device-token/reload")
+                        "/settings/device-token/reload",
+                        "/tap/prune", "/tap/clear")
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -22124,6 +22279,8 @@ class Handler(BaseHTTPRequestHandler):
         # Body-tracking state must also start clean for every request, otherwise
         # a later drain would skip a body that has not been read yet.
         self._body_consumed = False
+        self._client_model = ""
+        self._tap_client_body = None
         try:
             self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
@@ -22693,7 +22850,7 @@ class Handler(BaseHTTPRequestHandler):
         international one) earns an opaque 403 from upstream, so catch it here
         and say which key is bound where.
         """
-        if not realm or not model:
+        if not realm or not model or _is_multi_realm(realm):
             return ""
         if realm == "codearts":
             # CodeArts 的模型名和 WorkBuddy 大量重叠（GLM-5.2、
@@ -22772,6 +22929,95 @@ class Handler(BaseHTTPRequestHandler):
             return parse_qs(urlparse(self.path).query).get("realm", [None])[0]
         except Exception:
             return None
+    def _resolve_dispatch_realm(self, model):
+        """Return (target_realm, allow_realm_fallback, cross_realm_mode)."""
+        pinned = pinned_account()
+        explicit_or_bound = self._request_realm()
+        lb_mode = wb_settings.cross_realm_mode(ACCOUNTS_DIR)
+        if pinned is not None:
+            if explicit_or_bound:
+                return explicit_or_bound, False, None
+            if lb_mode in ("merge", "cn_first"):
+                return pinned.realm, False, None
+            return CURRENT_REALM, True, None
+        if explicit_or_bound:
+            return explicit_or_bound, False, None
+        if CURRENT_REALM == "codearts":
+            return "codearts", False, None
+        owner = exclusive_realm(model)
+        if owner in ("intl", "cn"):
+            if lb_mode in ("merge", "cn_first"):
+                return owner, False, None
+            return CURRENT_REALM, True, None
+        if lb_mode == "merge":
+            return ("cn", "intl"), False, "merge"
+        if lb_mode == "cn_first":
+            return "cn", False, "cn_first"
+        return CURRENT_REALM, True, None
+
+    def _tap_capture(self, *, body, path=None, protocol="chat", status=200,
+                     latency_ms=None, first_token_ms=None, stream=False,
+                     text=None, payload=None, usage=None, error=None,
+                     upstream_source=None, upstream_body=None,
+                     upstream_headers=None, mapped_model=None,
+                     account=None, realm=None, trace_id=None,
+                     client_response=None):
+        """Best-effort Trace Tap capture; never propagates errors."""
+        if not wb_tap.is_enabled(ACCOUNTS_DIR):
+            return None
+        try:
+            client_body = (self._tap_client_body
+                           if isinstance(getattr(self, "_tap_client_body", None), dict)
+                           else body)
+            out_headers = upstream_headers
+            out_body = upstream_body
+            if upstream_source is not None:
+                outbound = getattr(upstream_source, "_wb_tap_outbound", None)
+                if isinstance(outbound, (tuple, list)) and len(outbound) == 2:
+                    if out_headers is None and outbound[0] is not None:
+                        out_headers = outbound[0]
+                    if outbound[1] is not None:
+                        out_body = outbound[1]
+            eff_realm = realm or (account.realm if account is not None else None)
+            if _is_multi_realm(eff_realm):
+                eff_realm = account.realm if account is not None else CURRENT_REALM
+            uid = getattr(account, "uid", None) if account is not None else None
+            ua = ""
+            if getattr(self, "headers", None) is not None:
+                ua = self.headers.get("User-Agent") or ""
+            return wb_tap.capture(
+                body=client_body,
+                headers=self.headers,
+                key=self.key_entry,
+                key_id=self._key_id(),
+                ua=ua,
+                path=path or self.path,
+                protocol=protocol,
+                status=int(status or 200),
+                latency_ms=latency_ms,
+                first_token_ms=first_token_ms,
+                stream=bool(stream),
+                text=text,
+                payload=payload,
+                usage=usage,
+                error=error,
+                upstream_body=out_body,
+                upstream_headers=out_headers,
+                mapped_model=mapped_model,
+                account_uid=uid,
+                realm=eff_realm,
+                trace_id=trace_id,
+                client_response=client_response,
+                accounts_dir=ACCOUNTS_DIR,
+                usage_dir=USAGE_DIR,
+            )
+        except Exception as exc:
+            try:
+                log("trace tap capture skipped: %s" % exc)
+            except Exception:
+                pass
+            return None
+
     def _authorized(self):
         if self._key_ok():
             return True
@@ -22832,6 +23078,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/codearts"):
             return True
+        if path.startswith("/tap"):
+            return True
         return False
     def _strip_pinned_prefix_only(self):
         """Strip /u/<ref> from self.path; returns False for a malformed ref."""
@@ -22878,9 +23126,35 @@ class Handler(BaseHTTPRequestHandler):
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods",
+                             "GET, POST, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_DELETE(self):
+        if not self._apply_pinned_route():
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if self._is_panel_route(path) and not self._panel_ok():
+            return self._error(401, "panel password required", "invalid_request_error")
+        if path.startswith("/tap/sessions/"):
+            rest = path[len("/tap/sessions/"):].strip("/")
+            if not rest or "/" in rest:
+                return self._error(404, "not found", "invalid_request_error")
+            try:
+                sid = int(rest)
+            except (TypeError, ValueError):
+                return self._error(400, "session id must be an integer",
+                                   "invalid_request_error")
+            if sid <= 0:
+                return self._error(400, "session id must be a positive integer",
+                                   "invalid_request_error")
+            deleted = wb_tap.delete_session(sid, usage_dir=USAGE_DIR)
+            if not deleted:
+                return self._error(404, "session not found", "invalid_request_error")
+            return self._json(200, {"ok": True, "deleted": True, "id": sid})
+        return self._error(404, "not found", "invalid_request_error")
     def do_GET(self):
         if not self._apply_pinned_route():
             return
@@ -22965,6 +23239,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_export(query)
         if path == "/accounts/login/poll":
             return self._get_accounts_login_poll(query)
+        if path == "/accounts/compensation":
+            return self._get_accounts_compensation(query)
+        if path == "/accounts/region/info":
+            return self._get_accounts_region_info(query)
+        if path == "/usage/governance":
+            return self._json(200, wb_usage_gov.governance_status(
+                USAGE_DIR, accounts_dir=ACCOUNTS_DIR))
+        if path.startswith("/tap/") or path == "/tap":
+            return self._get_tap_route(path, query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
         if path == "/usage/by-account":
@@ -23158,27 +23441,64 @@ class Handler(BaseHTTPRequestHandler):
     def _get_v1_models(self):
         if not self._authorized():
             return
-        req_realm = self._request_realm() or CURRENT_REALM
-        if req_realm == "codearts":
+        req_realm = self._request_realm()
+        lb_mode = wb_settings.cross_realm_mode(ACCOUNTS_DIR)
+        pinned = pinned_account()
+        merged_unbound = (
+            lb_mode in ("merge", "cn_first")
+            and not req_realm
+            and pinned is None
+            and CURRENT_REALM != "codearts"
+        )
+        effective_realm = req_realm or CURRENT_REALM
+        if effective_realm == "codearts" and not merged_unbound:
             return self._get_codearts_models()
-        try:
-            entries = fetch_models(realm=req_realm)
-        except Exception as exc:
-            return self._error(502, str(exc))
+        entry_realms = {}
+        if merged_unbound:
+            primary = ("cn" if lb_mode == "cn_first"
+                       else (CURRENT_REALM if CURRENT_REALM in ("cn", "intl") else "cn"))
+            secondary = "intl" if primary == "cn" else "cn"
+            merged = []
+            seen_ids = set()
+            last_exc = None
+            for cand_realm in (primary, secondary):
+                try:
+                    cand_entries = fetch_models(realm=cand_realm)
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                for mid, meta in cand_entries:
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    entry_realms[mid] = cand_realm
+                    merged.append((mid, meta))
+            if not merged and last_exc is not None:
+                return self._error(502, str(last_exc))
+            entries = merged
+            meta_realm = primary
+        else:
+            try:
+                entries = fetch_models(realm=effective_realm)
+            except Exception as exc:
+                return self._error(502, str(exc))
+            meta_realm = effective_realm
         # Level 4 is best effort: warm the local cache in the background at
         # most once per cooldown; offline deployments just keep the fallback.
         try:
             wb_modelsdev.refresh_async(ACCOUNTS_DIR, log=log)
         except Exception:
             pass
-        data = [model_entry(mid, meta, req_realm) for mid, meta in entries]
+        data = [
+            model_entry(mid, meta, entry_realms.get(mid, effective_realm))
+            for mid, meta in entries
+        ]
         try:
             # 别名开关关着时 effective_model_aliases() 返回空表：别名既不进
             # 清单也不改写请求，原模型名照旧可用。
             aliases = wb_settings.effective_model_aliases(ACCOUNTS_DIR)
         except Exception:
             aliases = {}
-        pinned = pinned_account()
         if pinned is not None:
             # 定址路由宣告的是「这个账号实际能接的模型」：该账号禁用的模型
             # 不出现在清单里，客户端按账号拆 provider 时才不会选到必失败的项。
@@ -23202,32 +23522,42 @@ class Handler(BaseHTTPRequestHandler):
         # 可选：清单只宣告当前账号池里至少有一个账号能服务的模型。默认关闭
         # 保持全量目录；PRO ONLY 模型只有在池里有付费账号时才列出。
         if wb_settings.models_only_available(ACCOUNTS_DIR):
-            data = [m for m in data
-                    if models_available_for(m.get("id"),
-                                            req_realm or CURRENT_REALM)]
+            if merged_unbound:
+                def _avail_merged(mid):
+                    owner = exclusive_realm(mid)
+                    check_realms = (owner,) if owner in ("cn", "intl") else ("cn", "intl")
+                    return any(models_available_for(mid, r) for r in check_realms)
+                data = [m for m in data if _avail_merged(m.get("id"))]
+            else:
+                data = [m for m in data
+                        if models_available_for(m.get("id"),
+                                                effective_realm or CURRENT_REALM)]
         # #505: 单向标注——只说「免费账号不可用」，从不宣称可用。数据源就是
         # 调度器拦人用的那份 tier map（上游目录的 `modelTiers`），所以标注与
         # 实际拦截不可能互相矛盾：被门控的模型在本地就被拒，请求根本发不到
         # 上游——这也是「撞到 11158 才写标」那条旧通道后来一直空着的原因。
         # 没有标注 = 未知，不等于可用。
-        label_realm = req_realm or CURRENT_REALM
-        gate_at = wb_tiers.ingested_at(label_realm)
+        gate_cache = {}
         for m in data:
-            if wb_tiers.requires_pro(m.get("id"), label_realm):
+            mid = m.get("id")
+            m_realm = entry_realms.get(mid, effective_realm or CURRENT_REALM)
+            if m_realm not in gate_cache:
+                gate_cache[m_realm] = wb_tiers.ingested_at(m_realm)
+            if wb_tiers.requires_pro(mid, m_realm):
                 m["entitlement"] = {
                     "source": "catalog",
                     "required": "standard",
-                    "at": gate_at,
+                    "at": gate_cache[m_realm],
                 }
         # Operator aliases are advertised next to their target (see
         # alias_model_entries): clients that discover the catalogue must be
         # able to see the name they are expected to send.
         data = alias_model_entries(data, aliases)
         payload = {"object": "list", "data": data,
-                   "realm": req_realm or CURRENT_REALM}
+                   "realm": meta_realm or CURRENT_REALM}
         # 来源说明（面板展示用）：这批清单是上游 API 实时取的，还是读的
         # 本机桌面缓存文件/内置快照，以及各自的时间戳。
-        meta = catalog_meta(req_realm)
+        meta = catalog_meta(meta_realm)
         if meta:
             payload["catalog"] = meta
         return self._json(200, payload)
@@ -25441,6 +25771,125 @@ class Handler(BaseHTTPRequestHandler):
             if reconcile_codearts_realm():
                 reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国际版；"
                                     "绑定 CodeArts 的 Key 需要改绑后才能继续使用。")
+        if "cross_realm_mode" in payload:
+            raw = payload.get("cross_realm_mode")
+            if not isinstance(raw, str):
+                return self._error(400, "cross_realm_mode must be a string",
+                                   "invalid_request_error")
+            try:
+                reply["cross_realm_mode"] = wb_settings.set_cross_realm_mode(
+                    ACCOUNTS_DIR, raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "compensation_auto_claim" in payload:
+            raw = payload.get("compensation_auto_claim")
+            if not isinstance(raw, bool):
+                return self._error(
+                    400, "compensation_auto_claim must be true or false",
+                    "invalid_request_error")
+            reply["compensation_auto_claim"] = (
+                wb_settings.set_compensation_auto_claim(ACCOUNTS_DIR, raw))
+        tap_patch = (payload.get("tap") if "tap" in payload
+                     else payload.get("tap_config") if "tap_config" in payload
+                     else None)
+        if "tap" in payload or "tap_config" in payload:
+            if not isinstance(tap_patch, dict):
+                return self._error(400, "tap must be an object",
+                                   "invalid_request_error")
+            try:
+                reply["tap"] = wb_tap.save_config(ACCOUNTS_DIR, tap_patch)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "usage_rotate_max_mb" in payload:
+            raw = payload.get("usage_rotate_max_mb")
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                return self._error(
+                    400, "usage_rotate_max_mb must be an integer",
+                    "invalid_request_error")
+            try:
+                reply["usage_rotate_max_mb"] = (
+                    wb_settings.set_usage_rotate_max_mb(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "usage_rotate_max_days" in payload:
+            raw = payload.get("usage_rotate_max_days")
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                return self._error(
+                    400, "usage_rotate_max_days must be an integer",
+                    "invalid_request_error")
+            try:
+                reply["usage_rotate_max_days"] = (
+                    wb_settings.set_usage_rotate_max_days(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "usage_archive_keep_days" in payload:
+            raw = payload.get("usage_archive_keep_days")
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                return self._error(
+                    400, "usage_archive_keep_days must be an integer",
+                    "invalid_request_error")
+            try:
+                reply["usage_archive_keep_days"] = (
+                    wb_settings.set_usage_archive_keep_days(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        fairness_changed = False
+        if "cost_ledger_enabled" in payload:
+            raw = payload.get("cost_ledger_enabled")
+            if not isinstance(raw, bool):
+                return self._error(
+                    400, "cost_ledger_enabled must be true or false",
+                    "invalid_request_error")
+            reply["cost_ledger_enabled"] = wb_settings.set_cost_ledger_enabled(
+                ACCOUNTS_DIR, raw)
+            fairness_changed = True
+        if "idle_weight_per_hour" in payload:
+            raw = payload.get("idle_weight_per_hour")
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return self._error(
+                    400, "idle_weight_per_hour must be a number",
+                    "invalid_request_error")
+            try:
+                reply["idle_weight_per_hour"] = (
+                    wb_settings.set_idle_weight_per_hour(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            fairness_changed = True
+        if "idle_weight_max" in payload:
+            raw = payload.get("idle_weight_max")
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return self._error(
+                    400, "idle_weight_max must be a number",
+                    "invalid_request_error")
+            try:
+                reply["idle_weight_max"] = wb_settings.set_idle_weight_max(
+                    ACCOUNTS_DIR, raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            fairness_changed = True
+        if fairness_changed and POOL is not None:
+            try:
+                POOL.apply_fairness_settings()
+            except Exception as exc:
+                log("apply_fairness_settings failed: %s" % exc, level="WARN")
+        if "sanitize_extra_features" in payload:
+            raw = payload.get("sanitize_extra_features")
+            if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+                return self._error(
+                    400, "sanitize_extra_features must be a list of strings",
+                    "invalid_request_error")
+            try:
+                reply["sanitize_extra_features"] = (
+                    wb_settings.set_sanitize_extra_features(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "sanitize_extra_rewrites" in payload:
+            raw = payload.get("sanitize_extra_rewrites")
+            try:
+                reply["sanitize_extra_rewrites"] = (
+                    wb_settings.set_sanitize_extra_rewrites(ACCOUNTS_DIR, raw))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         new_key = payload.get("api_key")
         if new_key is not None:
             new_key = str(new_key).strip()
@@ -26292,6 +26741,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_accounts_import(payload)
         if path == "/accounts/add-api-key":
             return self._route_accounts_add_api_key(payload)
+        if path in ("/accounts/compensation/claim", "/tasks/compensation"):
+            return self._route_accounts_compensation_claim(payload)
+        if path == "/accounts/region/submit":
+            return self._route_accounts_region_submit(payload)
+        if path == "/accounts/trial/claim":
+            return self._route_accounts_trial_claim(payload)
         return self._error(404, "unknown account endpoint", "invalid_request_error")
     def _route_accounts_product(self, payload):
         """切换出站身分（cli <-> workbuddy），并即时回传结果。
@@ -26874,10 +27329,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("login auto proxy slot: CodeArts bindings unavailable (%s)" % exc)
         expected_uid = str(payload.get("expected_uid") or payload.get("uid") or "").strip()
+        region = payload.get("region")
+        if region is not None and not isinstance(region, str):
+            return self._error(400, "region must be a string", "invalid_request_error")
+        region_val = region.strip() if isinstance(region, str) else None
         try:
             started = POOL.start_login(realm=target_realm, platform=platform,
                                        proxy_slot=slot_id, taken_slots=taken,
-                                       expected_uid=expected_uid)
+                                       expected_uid=expected_uid,
+                                       region=region_val)
         except wb_accounts.LoginProxySlotError as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except wb_accounts.TLSVerifyError as exc:
@@ -27133,11 +27593,25 @@ class Handler(BaseHTTPRequestHandler):
             log("account %s %s"
                 % (uid[:8], "enabled" if payload.get("enabled") else "disabled"))
         if "tasksEnabled" in payload:
-            updated = POOL.set_tasks_enabled(uid, bool(payload.get("tasksEnabled")))
+            raw_te = payload.get("tasksEnabled")
+            if not isinstance(raw_te, bool):
+                return self._error(400, "tasksEnabled must be true or false",
+                                   "invalid_request_error")
+            updated = POOL.set_tasks_enabled(uid, raw_te)
             if updated is None:
                 return self._error(404, "no such account")
             log("account %s tasks %s"
-                % (uid[:8], "enabled" if payload.get("tasksEnabled") else "disabled"))
+                % (uid[:8], "enabled" if raw_te else "disabled"))
+        if "skip_tasks" in payload or "skipTasks" in payload:
+            raw_skip = (payload.get("skip_tasks")
+                        if "skip_tasks" in payload else payload.get("skipTasks"))
+            if not isinstance(raw_skip, bool):
+                return self._error(400, "skip_tasks must be true or false",
+                                   "invalid_request_error")
+            updated = POOL.set_tasks_enabled(uid, not raw_skip)
+            if updated is None:
+                return self._error(404, "no such account")
+            log("account %s skip_tasks set to %s" % (uid[:8], raw_skip))
         if "weight" in payload:
             try:
                 weight = int(payload.get("weight"))
@@ -27184,9 +27658,9 @@ class Handler(BaseHTTPRequestHandler):
         if updated is None:
             return self._error(
                 400,
-                "nothing to update: pass 'enabled', 'tasksEnabled', 'proxy', "
-                "'proxySlot', 'weight', 'note', 'group', 'disabledModels' "
-                "or 'poolScope'"
+                "nothing to update: pass 'enabled', 'tasksEnabled', 'skip_tasks', "
+                "'proxy', 'proxySlot', 'weight', 'note', 'group', "
+                "'disabledModels' or 'poolScope'"
             )
         return self._json_panel(200, {"account": updated})
 
@@ -27215,6 +27689,31 @@ class Handler(BaseHTTPRequestHandler):
                 "uids": moved,
                 "accounts": account_views(),
             })
+        has_enabled = "enabled" in payload
+        has_tasks = ("tasksEnabled" in payload or "skip_tasks" in payload
+                     or "skipTasks" in payload)
+        if not has_enabled and not has_tasks:
+            return self._error(400, "enabled or skip_tasks must be true or false",
+                               "invalid_request_error")
+        raw_enabled = payload.get("enabled") if has_enabled else None
+        if has_enabled and not isinstance(raw_enabled, bool):
+            return self._error(400, "enabled must be true or false",
+                               "invalid_request_error")
+        tasks_enabled = None
+        if has_tasks:
+            if "tasksEnabled" in payload:
+                val = payload.get("tasksEnabled")
+                if not isinstance(val, bool):
+                    return self._error(400, "tasksEnabled must be true or false",
+                                       "invalid_request_error")
+                tasks_enabled = val
+            else:
+                val = (payload.get("skip_tasks")
+                       if "skip_tasks" in payload else payload.get("skipTasks"))
+                if not isinstance(val, bool):
+                    return self._error(400, "skip_tasks must be true or false",
+                                       "invalid_request_error")
+                tasks_enabled = not val
         uids = payload.get("uids")
         if uids is not None:
             # Checkbox batch actions are an explicit set, not a group or the
@@ -27235,36 +27734,353 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(
                     404, "no such account: %s" % ", ".join(missing[:5]),
                     "invalid_request_error")
-            raw_enabled = payload.get("enabled")
-            if not isinstance(raw_enabled, bool):
-                return self._error(400, "enabled must be true or false",
-                                   "invalid_request_error")
-            changed = POOL.set_enabled_many(wanted, raw_enabled)
-            log("selected accounts: %d %s"
-                % (len(changed),
-                   "enabled" if raw_enabled else "disabled"))
+            changed = []
+            if has_enabled:
+                changed = POOL.set_enabled_many(wanted, raw_enabled)
+                log("selected accounts: %d %s"
+                    % (len(changed),
+                       "enabled" if raw_enabled else "disabled"))
+            if tasks_enabled is not None:
+                t_changed = POOL.set_tasks_enabled_many(wanted, tasks_enabled)
+                if not has_enabled:
+                    changed = t_changed
+                log("selected accounts tasks %s: %d"
+                    % ("enabled" if tasks_enabled else "disabled", len(t_changed)))
             return self._json_panel(200, {
+                "ok": True,
                 "changed": len(changed),
                 "uids": changed,
                 "accounts": account_views(),
             })
         group = str(payload.get("group") or "").strip()
         if group:
-            raw_enabled = payload.get("enabled")
-            if not isinstance(raw_enabled, bool):
-                return self._error(400, "enabled must be true or false",
-                                   "invalid_request_error")
-            changed = POOL.set_group_enabled(group, raw_enabled)
-            log("accounts in group %r: %d %s"
-                % (group, len(changed),
-                   "enabled" if raw_enabled else "disabled"))
+            changed = []
+            if has_enabled:
+                changed = POOL.set_group_enabled(group, raw_enabled)
+                log("accounts in group %r: %d %s"
+                    % (group, len(changed),
+                       "enabled" if raw_enabled else "disabled"))
+            if tasks_enabled is not None:
+                t_changed = POOL.set_all_tasks_enabled(tasks_enabled, group=group)
+                if not has_enabled:
+                    changed = t_changed
+                log("accounts in group %r tasks %s: %d"
+                    % (group, "enabled" if tasks_enabled else "disabled",
+                       len(t_changed)))
+            return self._json_panel(200, {
+                "ok": True,
+                "changed": len(changed),
+                "uids": changed,
+                "accounts": account_views(),
+            })
+        changed_count = 0
+        changed_uids = []
+        if has_enabled:
+            changed_uids = POOL.set_all_enabled(raw_enabled) or []
+            changed_count = len(changed_uids)
+        if tasks_enabled is not None:
+            t_changed = POOL.set_all_tasks_enabled(tasks_enabled)
+            if not has_enabled:
+                changed_uids = t_changed
+                changed_count = len(t_changed)
+        return self._json_panel(200, {
+            "ok": True,
+            "changed": changed_count,
+            "accounts": account_views(),
+        })
+
+    def _get_accounts_compensation(self, query):
+        if POOL is None:
+            return self._json_panel(200, {"ok": True, "results": []})
+        uid = str((query.get("uid") or [""])[0] or "").strip()
+        if uid:
+            acc = POOL.get(uid)
+            if acc is None:
+                return self._error(404, "no such account", "invalid_request_error")
+            targets = [acc]
         else:
-            raw_enabled = payload.get("enabled")
-            if not isinstance(raw_enabled, bool):
-                return self._error(400, "enabled must be true or false",
+            targets = [a for a in POOL.accounts
+                       if a.realm == "cn" and a.enabled
+                       and not a.uses_enterprise_billing()]
+        import wb_tasks
+        results = []
+        for acc in targets:
+            res = wb_tasks.compensation_status(acc)
+            results.append({"uid": acc.uid, "nickname": acc.nickname, **res})
+        return self._json_panel(200, {"ok": True, "results": results})
+
+    def _route_accounts_compensation_claim(self, payload):
+        if POOL is None:
+            return self._error(503, "account pool unavailable")
+        uid = str(payload.get("uid") or "").strip()
+        if uid and uid != "all":
+            acc = POOL.get(uid)
+            if acc is None:
+                return self._error(404, "no such account", "invalid_request_error")
+            if acc.realm != "cn":
+                return self._json_panel(200, {
+                    "ok": False,
+                    "msg": "仅国内版账号支持算力补偿领取",
+                    "results": [],
+                    "summary": {"claimed": 0, "nothing": 0, "failed": 0,
+                                "skipped": 1, "total_credit": 0},
+                })
+            targets = [acc]
+        else:
+            targets = POOL.task_accounts("cn")
+        import wb_tasks
+        results = []
+        summary = {"claimed": 0, "nothing": 0, "failed": 0, "skipped": 0,
+                   "total_credit": 0}
+        for acc in targets:
+            if acc is None:
+                continue
+            res = wb_tasks.claim_compensation(acc, check_status=True, trigger="manual")
+            status = str(res.get("status") or ("claimed" if res.get("ok") else "failed"))
+            if status in summary:
+                summary[status] += 1
+            else:
+                summary["failed"] += 1
+            credit = int(res.get("credit") or 0)
+            summary["total_credit"] += credit
+            nick = acc.nickname or acc.uid[:8]
+            add_log_entry(f"[补偿领取] 账号 [{nick}]: {res.get('msg') or status}",
+                          level="INFO" if res.get("ok") else "WARN", tag="tasks")
+            results.append({"uid": acc.uid, "nickname": acc.nickname, **res})
+        if summary["claimed"] > 0:
+            invalidate_tasks_cache()
+        return self._json_panel(200, {
+            "ok": True,
+            "results": results,
+            "summary": summary,
+            "accounts": account_views(),
+        })
+
+    def _get_accounts_region_info(self, query):
+        uid = str((query.get("uid") or [""])[0] or "").strip()
+        if not uid:
+            return self._error(400, "uid required", "invalid_request_error")
+        if POOL is None:
+            return self._error(503, "account pool unavailable")
+        acc = POOL.get(uid)
+        if acc is None:
+            return self._error(404, "no such account", "invalid_request_error")
+        detected = wb_region.detect_region(acc)
+        reg = wb_region.registration_status(acc)
+        return self._json_panel(200, {
+            "ok": True,
+            "uid": acc.uid,
+            "nickname": acc.nickname,
+            "realm": acc.realm,
+            "region": getattr(acc, "region", "") or "",
+            "detected": detected,
+            "registration": reg,
+            "regions": list(wb_region.INTERNATIONAL_REGIONS),
+        })
+
+    def _route_accounts_region_submit(self, payload):
+        if POOL is None:
+            return self._error(503, "account pool unavailable")
+        uid = str(payload.get("uid") or "").strip()
+        region = str(payload.get("region") or "").strip()
+        if not uid or not region:
+            return self._error(400, "uid and region are required",
+                               "invalid_request_error")
+        acc = POOL.get(uid)
+        if acc is None:
+            return self._error(404, "no such account", "invalid_request_error")
+        res = wb_region.submit_region(acc, region)
+        if res.get("ok"):
+            if res.get("region"):
+                acc.region = res.get("region")
+                acc.save(ACCOUNTS_DIR)
+            if bool(payload.get("claim_trial")):
+                res["trial"] = wb_region.claim_trial(acc)
+        return self._json_panel(200, {
+            "uid": acc.uid,
+            **res,
+            "accounts": account_views(),
+        })
+
+    def _route_accounts_trial_claim(self, payload):
+        if POOL is None:
+            return self._error(503, "account pool unavailable")
+        uid = str(payload.get("uid") or "").strip()
+        if not uid:
+            return self._error(400, "uid required", "invalid_request_error")
+        acc = POOL.get(uid)
+        if acc is None:
+            return self._error(404, "no such account", "invalid_request_error")
+        res = wb_region.claim_trial(acc)
+        return self._json_panel(200, {
+            "uid": acc.uid,
+            **res,
+            "accounts": account_views(),
+        })
+
+    def _get_tap_route(self, path, query):
+        if path == "/tap/config":
+            return self._json(200, {
+                "config": wb_tap.get_config(ACCOUNTS_DIR),
+                "stats": wb_tap.stats(usage_dir=USAGE_DIR),
+            })
+        if path == "/tap/sessions":
+            try:
+                page = int((query.get("page") or ["1"])[0] or 1)
+                size = int((query.get("size") or ["20"])[0] or 20)
+                raw_days = (query.get("days") or [""])[0].strip()
+                days = int(raw_days) if raw_days else None
+            except (TypeError, ValueError):
+                return self._error(400, "invalid pagination query parameter",
                                    "invalid_request_error")
-            POOL.set_all_enabled(raw_enabled)
-        return self._json_panel(200, {"accounts": account_views()})
+            client = (query.get("client") or [""])[0].strip() or None
+            q = (query.get("q") or [""])[0].strip() or None
+            raw_aux = str((query.get("include_aux") or ["0"])[0] or "").strip().lower()
+            include_aux = raw_aux in ("1", "true", "yes", "on")
+            return self._json(200, wb_tap.list_sessions(
+                usage_dir=USAGE_DIR,
+                page=page,
+                size=size,
+                days=days,
+                client=client,
+                q=q,
+                include_aux=include_aux,
+            ))
+        if path.startswith("/tap/sessions/"):
+            rest = path[len("/tap/sessions/"):].strip("/")
+            export_mode = False
+            if rest.endswith("/export"):
+                rest = rest[:-len("/export")].strip("/")
+                export_mode = True
+            if not rest or "/" in rest:
+                return self._error(404, "not found", "invalid_request_error")
+            try:
+                sid = int(rest)
+            except (TypeError, ValueError):
+                return self._error(400, "session id must be an integer",
+                                   "invalid_request_error")
+            if sid <= 0:
+                return self._error(400, "session id must be a positive integer",
+                                   "invalid_request_error")
+            if export_mode:
+                html_doc = wb_tap.export_html(sid, usage_dir=USAGE_DIR)
+                if html_doc is None:
+                    return self._error(404, "session not found", "invalid_request_error")
+                body = html_doc.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(
+                    "Content-Disposition",
+                    'attachment; filename="workbuddy-trace-%d.html"' % sid,
+                )
+                self.send_header("Cache-Control", "no-store")
+                if cors_origin_allowed(self.path):
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            sess = wb_tap.get_session(sid, usage_dir=USAGE_DIR)
+            if sess is None:
+                return self._error(404, "session not found", "invalid_request_error")
+            return self._json(200, sess)
+        if path.startswith("/tap/turns/"):
+            rest = path[len("/tap/turns/"):].strip("/")
+            if not rest or "/" in rest:
+                return self._error(404, "not found", "invalid_request_error")
+            try:
+                tid = int(rest)
+            except (TypeError, ValueError):
+                return self._error(400, "turn id must be an integer",
+                                   "invalid_request_error")
+            if tid <= 0:
+                return self._error(400, "turn id must be a positive integer",
+                                   "invalid_request_error")
+            turn = wb_tap.get_turn(tid, usage_dir=USAGE_DIR)
+            if turn is None:
+                return self._error(404, "turn not found", "invalid_request_error")
+            return self._json(200, turn)
+        if path == "/tap/diff":
+            raw_before = (query.get("before") or [""])[0].strip()
+            raw_after = (query.get("after") or [""])[0].strip()
+            if not raw_before or not raw_after:
+                return self._error(400, "before and after turn ids are required",
+                                   "invalid_request_error")
+            try:
+                before_id = int(raw_before)
+                after_id = int(raw_after)
+            except (TypeError, ValueError):
+                return self._error(400, "before and after must be integers",
+                                   "invalid_request_error")
+            if before_id <= 0 or after_id <= 0:
+                return self._error(400, "turn ids must be positive integers",
+                                   "invalid_request_error")
+            res = wb_tap.diff(before_id, after_id, usage_dir=USAGE_DIR)
+            if res is None:
+                return self._error(404, "turn not found", "invalid_request_error")
+            return self._json(200, res)
+        return self._error(404, "not found", "invalid_request_error")
+
+    def _post_tap_route(self, path):
+        if path == "/tap/config":
+            payload = self._payload_or_error()
+            if payload is None:
+                return
+            try:
+                cfg = wb_tap.save_config(ACCOUNTS_DIR, payload)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            return self._json(200, {"ok": True, "config": cfg})
+        if path == "/tap/prune":
+            res = wb_tap.prune(accounts_dir=ACCOUNTS_DIR, usage_dir=USAGE_DIR)
+            return self._json(200, {"ok": True, **res})
+        if path == "/tap/clear":
+            res = wb_tap.clear(usage_dir=USAGE_DIR)
+            return self._json(200, {"ok": True, **res})
+        if path.startswith("/tap/sessions/") and path.endswith("/delete"):
+            self._handle_expect_continue()
+            self._discard_body()
+            rest = path[len("/tap/sessions/"):-len("/delete")].strip("/")
+            if not rest or "/" in rest:
+                return self._error(404, "not found", "invalid_request_error")
+            try:
+                sid = int(rest)
+            except (TypeError, ValueError):
+                return self._error(400, "session id must be an integer",
+                                   "invalid_request_error")
+            if sid <= 0:
+                return self._error(400, "session id must be a positive integer",
+                                   "invalid_request_error")
+            deleted = wb_tap.delete_session(sid, usage_dir=USAGE_DIR)
+            if not deleted:
+                return self._error(404, "session not found", "invalid_request_error")
+            return self._json(200, {"ok": True, "deleted": True, "id": sid})
+        return self._error(404, "not found", "invalid_request_error")
+
+    def _post_usage_rotate(self):
+        payload = self._payload_or_error()
+        if payload is None:
+            return
+        max_mb = wb_settings.usage_rotate_max_mb(ACCOUNTS_DIR)
+        max_days = wb_settings.usage_rotate_max_days(ACCOUNTS_DIR)
+        keep_days = wb_settings.usage_archive_keep_days(ACCOUNTS_DIR)
+        force = bool(payload.get("force", True))
+        if "keep_days" in payload:
+            raw_kd = payload.get("keep_days")
+            if isinstance(raw_kd, bool) or not isinstance(raw_kd, int) or raw_kd < 0:
+                return self._error(400, "keep_days must be a non-negative integer",
+                                   "invalid_request_error")
+            keep_days = raw_kd
+        res = wb_usage_gov.rotate_usage_log(
+            USAGE_DIR,
+            max_mb=max_mb,
+            max_days=max_days,
+            keep_days=keep_days,
+            force=force,
+        )
+        status_obj = wb_usage_gov.governance_status(
+            USAGE_DIR, accounts_dir=ACCOUNTS_DIR)
+        return self._json(200, {"ok": True, "rotation": res, "governance": status_obj})
 
     def _route_accounts_delete(self, payload):
         uid = payload.get("uid")
@@ -27450,9 +28266,9 @@ class Handler(BaseHTTPRequestHandler):
                sorted(custom_names) or "-", compaction, key_label(self._key_id()) or "-")
         )
         try:
-            explicit_realm = self._request_realm()
-            req_realm = explicit_realm or CURRENT_REALM
-            blocked = self._cross_realm_error(chat_req.get("model"), req_realm)
+            target_realm, allow_fb, lb_mode = self._resolve_dispatch_realm(
+                chat_req.get("model"))
+            blocked = self._cross_realm_error(chat_req.get("model"), target_realm)
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
             banned = self._banned_model_error(chat_req.get("model"))
@@ -27461,73 +28277,104 @@ class Handler(BaseHTTPRequestHandler):
             key_blocked = self._key_model_error(chat_req.get("model"))
             if key_blocked:
                 return self._error(400, key_blocked, "invalid_request_error")
-            if req_realm == "codearts":
+            if target_realm == "codearts":
                 return self._handle_codearts_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
-                chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                chat_req, session_key=session_key, target_realm=target_realm,
+                allow_realm_fallback=allow_fb, cross_realm_mode=lb_mode,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
+            eff_realm = account.realm
         except PinnedAccountError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, exc.status, exc.message[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=exc.account_uid, key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=exc.status,
+                              latency_ms=wall, stream=want_stream, error=exc.message,
+                              upstream_source=exc)
             return self._error(exc.status, exc.message, "invalid_request_error")
         except ContentRejected as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 403, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=403,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc)
             return self._error(403, "upstream 403: %s" % (exc.detail or "content rejected"),
                                "invalid_request_error")
         except LocalNetworkError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 503, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=503,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc)
             return self._error(503, "本机网络不可用：%s - 请检查本机网络/代理后重试"
                                     "（本次不计入账号熔断）" % (exc.detail or "DNS/路由失败"),
                                "invalid_request_error")
         except wb_accounts.TLSVerifyError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=502,
+                              latency_ms=wall, stream=want_stream, error=str(exc),
+                              upstream_source=exc)
             return self._error(502, str(exc), "invalid_request_error")
         except RateLimited as exc:
             t = time.time() - t_start
             record_error(model, 429, exc.detail[:200], elapsed_ms=int(t * 1000),
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=429,
+                              latency_ms=int(t * 1000), stream=want_stream,
+                              error=exc.detail, upstream_source=exc)
             return self._rate_limited(exc)
         except urllib.error.HTTPError as exc:
+            wall = int((time.time() - t_start) * 1000)
             detail = read_http_error(exc, 600).decode("utf-8", "replace")
             maybe_dump_11_128(exc, detail, "responses", model, fp=fp,
                               stream=want_stream,
                               client_headers=getattr(self, "headers", None))
             record_error(model, exc.code, detail,
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          proxy_slot=getattr(exc, "proxy_slot", None),
                          proxy_exit=getattr(exc, "proxy_exit", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="responses", status=exc.code,
+                              latency_ms=wall, stream=want_stream, error=detail,
+                              upstream_source=exc)
             return self._error(exc.code, f"upstream {exc.code}: {detail}")
         except Exception as exc:
+            wall = int((time.time() - t_start) * 1000)
+            low = str(exc).lower()
+            err_st = 503 if ("no account" in low or "no usable account" in low
+                             or "no enabled account" in low) else 502
+            self._tap_capture(body=payload, protocol="responses", status=err_st,
+                              latency_ms=wall, stream=want_stream, error=str(exc),
+                              upstream_source=exc)
             return upstream_failure_response(self, model, exc, t_start,
                                              self._key_id())
         with upstream:
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm=req_realm)
+                    session_key=session_key, realm=eff_realm)
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                    base_body=chat_req, session_key=session_key, realm=req_realm,
+                    base_body=chat_req, session_key=session_key, realm=eff_realm,
                     effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                base_body=chat_req, session_key=session_key, realm=req_realm,
+                base_body=chat_req, session_key=session_key, realm=eff_realm,
                 effort=effort)
 
     def _responses_compaction_response(self, upstream, model, fp, account, t_start,
@@ -27543,26 +28390,48 @@ class Handler(BaseHTTPRequestHandler):
         items` and keeps the uncompacted history, which is how a long thread
         walks past the model's window.
         """
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
         try:
             chat_obj = aggregate_stream(upstream, model, None)
         except Exception as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, "compaction failed: %s" % exc,
-                         elapsed_ms=int((time.time() - t_start) * 1000),
-                         account=account.uid, key=self._key_id())
+                         elapsed_ms=wall,
+                         account=account.uid, realm=realm, key=self._key_id())
+            self._tap_capture(body={"model": model}, protocol="responses",
+                              status=502, latency_ms=wall, stream=want_stream,
+                              error=str(exc), upstream_source=upstream,
+                              text=(raw_tap.text() if raw_tap is not None else None),
+                              mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                              account=account, realm=realm)
             return self._error(502, "upstream stream error: %s" % exc)
         choice = (chat_obj.get("choices") or [{}])[0]
         summary = str((choice.get("message") or {}).get("content") or "").strip()
         if not summary:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, "compaction produced no summary",
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=account.uid, usage=chat_obj.get("usage"),
-                         stream=False, fp=fp, outcome="failed", key=self._key_id())
+                         stream=False, fp=fp, outcome="failed", realm=realm,
+                         key=self._key_id())
+            self._tap_capture(body={"model": model}, protocol="responses",
+                              status=502, latency_ms=wall, stream=want_stream,
+                              error="compaction produced no summary",
+                              upstream_source=upstream,
+                              payload=chat_obj,
+                              text=(raw_tap.text() if raw_tap is not None else None),
+                              usage=chat_obj.get("usage"),
+                              mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                              account=account, realm=realm)
             return self._error(
                 502, "compaction produced no summary (the model returned no text); retry")
         wall = int((time.time() - t_start) * 1000)
         record_upstream_usage(upstream, model, chat_obj.get("usage"), stream=False,
                               elapsed_ms=wall, fp=fp, account=account.uid,
-                              key=self._key_id())
+                              realm=realm, key=self._key_id())
         item = {
             "id": _new_id("cmp_"),
             "type": "compaction",
@@ -27581,6 +28450,13 @@ class Handler(BaseHTTPRequestHandler):
                 "metadata": {},
                 "usage": usage,
             }
+            self._tap_capture(body={"model": model}, protocol="responses",
+                              status=200, latency_ms=wall, stream=False,
+                              upstream_source=upstream, payload=chat_obj,
+                              text=(raw_tap.text() if raw_tap is not None else None),
+                              client_response=obj, usage=chat_obj.get("usage"),
+                              mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                              account=account, realm=realm)
             return self._json(200, obj)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -27591,6 +28467,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         resp_id = _new_id("resp_")
         seq = 0
+        tap_frames = [] if tap_on else None
 
         def ev(etype, payload):
             nonlocal seq
@@ -27598,8 +28475,11 @@ class Handler(BaseHTTPRequestHandler):
             data = {"type": etype, "sequence_number": seq}
             data.update(payload)
             body = json.dumps(data, ensure_ascii=False)
-            return ("event: " + etype + chr(10) + "data: " + body
-                    + chr(10) + chr(10)).encode("utf-8")
+            raw_ev = ("event: " + etype + chr(10) + "data: " + body
+                      + chr(10) + chr(10))
+            if tap_frames is not None:
+                tap_frames.append(raw_ev)
+            return raw_ev.encode("utf-8")
 
         base = {
             "id": resp_id,
@@ -27621,6 +28501,14 @@ class Handler(BaseHTTPRequestHandler):
                                  usage=usage or {"input_tokens": 0, "output_tokens": 0}),
             }))
             self.wfile.flush()
+            self._tap_capture(body={"model": model}, protocol="responses",
+                              status=200, latency_ms=wall, stream=True,
+                              upstream_source=upstream, payload=chat_obj,
+                              text=(raw_tap.text() if raw_tap is not None else None),
+                              client_response=("".join(tap_frames) if tap_frames is not None else None),
+                              usage=chat_obj.get("usage"),
+                              mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                              account=account, realm=realm)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -27640,6 +28528,11 @@ class Handler(BaseHTTPRequestHandler):
                   "session_key": session_key,
                   "realm": realm}
         first_ms = None
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
+        tap_client_frames = [] if tap_on else None
         heartbeat = SSEHeartbeat(
             lambda data: (self.wfile.write(data), self.wfile.flush()),
             on_disconnect=lambda: upstream.close())
@@ -27657,7 +28550,14 @@ class Handler(BaseHTTPRequestHandler):
                     for frame in stream_responses_events(upstream, model, holder):
                         if first_ms is None:
                             first_ms = int((time.time() - t_start) * 1000)
-                        heartbeat.write(clean_responses_frame(frame))
+                        cleaned_frame = clean_responses_frame(frame)
+                        if tap_client_frames is not None and cleaned_frame:
+                            tap_client_frames.append(
+                                cleaned_frame.decode("utf-8", "replace")
+                                if isinstance(cleaned_frame, (bytes, bytearray))
+                                else str(cleaned_frame)
+                            )
+                        heartbeat.write(cleaned_frame)
                     # 每一轮的 token 都是真的花掉的，记帐要加总
                     total_usage = sum_usage(total_usage, holder.get("usage"))
                     internal = holder.get("internal_calls") or []
@@ -27674,6 +28574,10 @@ class Handler(BaseHTTPRequestHandler):
                         internal, holder, model, session_key, t_start, drop_tools=give_up,
                         reasoning_content=holder.get("reasoning_content"),
                         **key_open_kwargs(getattr(self, "key_entry", None)))
+                    realm = getattr(account, "realm", realm) or realm
+                    holder["realm"] = realm
+                    if raw_tap is not None:
+                        upstream._wb_tap_raw = raw_tap
                 if total_usage:
                     holder["usage"] = total_usage
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -27687,6 +28591,17 @@ class Handler(BaseHTTPRequestHandler):
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
                          fp=fp, account=account.uid, realm=realm,
                          outcome="client_aborted", key=self._key_id(), effort=effort)
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="responses",
+                status=499, latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error="client_aborted", upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
@@ -27697,6 +28612,17 @@ class Handler(BaseHTTPRequestHandler):
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
                          fp=fp, outcome="upstream_aborted", realm=realm,
                          key=self._key_id())
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="responses",
+                status=502, latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error=str(exc), upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             try:
                 self.wfile.write(responses_stream_error_frame(
                     "upstream stream aborted: %s" % exc))
@@ -27718,6 +28644,18 @@ class Handler(BaseHTTPRequestHandler):
                      fp=fp, account=account.uid, realm=realm,
                      key=self._key_id(), effort=effort,
                      outcome=("failed" if holder.get("empty_reasoning") else "completed"))
+        self._tap_capture(
+            body=base_body or {"model": model}, protocol="responses",
+            status=(502 if holder.get("empty_reasoning") else 200),
+            latency_ms=wall, first_token_ms=first_ms, stream=True,
+            error=("empty_reasoning" if holder.get("empty_reasoning") else None),
+            upstream_source=upstream, upstream_body=base_body,
+            text=(raw_tap.text() if raw_tap is not None else None),
+            client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+            usage=holder.get("usage"),
+            mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+            account=account, realm=realm,
+        )
         return
 
     def _responses_nonstream_response(self, upstream, model, custom_names, request_meta, fp, account, t_start, namespace_map=None, base_body=None, session_key=None, realm=None, effort=None, allow_web_tools=True):
@@ -27733,13 +28671,26 @@ class Handler(BaseHTTPRequestHandler):
         holder = {"base_messages": (base_body or {}).get("messages"),
                   "base_body": base_body, "realm": realm,
                   "web_sources": sources}
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
         while True:
             try:
                 chat_obj = aggregate_stream(upstream, model, None)
             except Exception as exc:
+                wall = int((time.time() - t_start) * 1000)
                 record_error(model, 502, str(exc),
-                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             elapsed_ms=wall,
                              account=account.uid, realm=realm, key=self._key_id())
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="responses",
+                    status=502, latency_ms=wall, stream=False, error=str(exc),
+                    upstream_source=upstream, upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
                 return self._error(502, f"upstream stream error: {exc}")
             calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
             if not calls:
@@ -27756,10 +28707,24 @@ class Handler(BaseHTTPRequestHandler):
                     calls, holder, model, session_key, t_start, drop_tools=give_up,
                     reasoning_content=round_message.get("reasoning_content"),
                     **key_open_kwargs(getattr(self, "key_entry", None)))
+                realm = getattr(account, "realm", realm) or realm
+                holder["realm"] = realm
+                if raw_tap is not None:
+                    upstream._wb_tap_raw = raw_tap
             except Exception as exc:
+                wall = int((time.time() - t_start) * 1000)
                 record_error(model, 502, "web tool follow-up failed: %s" % exc,
-                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             elapsed_ms=wall,
                              account=account.uid, realm=realm, key=self._key_id())
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="responses",
+                    status=502, latency_ms=wall, stream=False,
+                    error="web tool follow-up failed: %s" % exc,
+                    upstream_source=upstream, upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
                 return self._error(502, "web tool follow-up failed: %s" % exc)
             sources = holder.get("web_sources") or sources
         wall = int((time.time() - t_start) * 1000)
@@ -27771,11 +28736,32 @@ class Handler(BaseHTTPRequestHandler):
                          usage=chat_obj.get("usage"), stream=False,
                          fp=fp, outcome="empty_reasoning", realm=realm,
                          key=self._key_id())
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="responses",
+                status=502, latency_ms=wall, stream=False,
+                error="upstream returned reasoning without output text",
+                upstream_source=upstream, upstream_body=base_body,
+                payload=chat_obj,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=result, usage=chat_obj.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return self._error(
                 502, "upstream returned reasoning without output text; retry")
         record_upstream_usage(upstream, model, chat_obj.get("usage"), stream=False, elapsed_ms=wall, fp=fp,
                      account=account.uid, realm=realm, key=self._key_id(),
                      effort=effort)
+        self._tap_capture(
+            body=base_body or {"model": model}, protocol="responses",
+            status=200, latency_ms=wall, stream=False,
+            upstream_source=upstream, upstream_body=base_body,
+            payload=chat_obj,
+            text=(raw_tap.text() if raw_tap is not None else None),
+            client_response=result, usage=chat_obj.get("usage"),
+            mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+            account=account, realm=realm,
+        )
         return self._json(200, result)
 
     def _handle_messages_count_tokens(self, payload):
@@ -27820,9 +28806,9 @@ class Handler(BaseHTTPRequestHandler):
                chat_req.get("reasoning_effort"), len(chat_req.get("tools") or []),
                key_label(self._key_id()) or "-"))
         try:
-            explicit_realm = self._request_realm()
-            req_realm = explicit_realm or CURRENT_REALM
-            blocked = self._cross_realm_error(chat_req.get("model"), req_realm)
+            target_realm, allow_fb, lb_mode = self._resolve_dispatch_realm(
+                chat_req.get("model"))
+            blocked = self._cross_realm_error(chat_req.get("model"), target_realm)
             if blocked:
                 return self._anthropic_error(400, blocked, "invalid_request_error")
             banned = self._banned_model_error(chat_req.get("model"))
@@ -27831,47 +28817,69 @@ class Handler(BaseHTTPRequestHandler):
             key_blocked = self._key_model_error(chat_req.get("model"))
             if key_blocked:
                 return self._anthropic_error(400, key_blocked, "invalid_request_error")
-            if req_realm == "codearts":
+            if target_realm == "codearts":
                 return self._handle_codearts_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
-                chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                chat_req, session_key=session_key, target_realm=target_realm,
+                allow_realm_fallback=allow_fb, cross_realm_mode=lb_mode,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
+            eff_realm = account.realm
         except PinnedAccountError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, exc.status, exc.message[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=exc.account_uid, key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=exc.status,
+                              latency_ms=wall, stream=want_stream, error=exc.message,
+                              upstream_source=exc)
             return self._anthropic_error(exc.status, exc.message)
         except ContentRejected as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 403, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=403,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc)
             return self._anthropic_error(403, "upstream 403: %s" %
                                           (exc.detail or "content rejected"),
                                           "permission_error")
         except LocalNetworkError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 503, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=503,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc)
             return self._anthropic_error(503, "本机网络不可用：%s - 请检查本机网络/代理后重试"
                                               "（本次不计入账号熔断）"
                                               % (exc.detail or "DNS/路由失败"),
                                          "api_error")
         except wb_accounts.TLSVerifyError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=502,
+                              latency_ms=wall, stream=want_stream, error=str(exc),
+                              upstream_source=exc)
             return self._anthropic_error(502, str(exc), "api_error")
         except RateLimited as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 429, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=429,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc)
             return self._anthropic_rate_limited(exc)
         except urllib.error.HTTPError as exc:
+            wall = int((time.time() - t_start) * 1000)
             try:
                 detail = read_http_error(exc, 600).decode("utf-8", "replace")
             except Exception:
@@ -27880,21 +28888,29 @@ class Handler(BaseHTTPRequestHandler):
                               stream=want_stream,
                               client_headers=getattr(self, "headers", None))
             record_error(model, exc.code, detail,
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          proxy_slot=getattr(exc, "proxy_slot", None),
                          proxy_exit=getattr(exc, "proxy_exit", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=exc.code,
+                              latency_ms=wall, stream=want_stream, error=detail,
+                              upstream_source=exc)
             return self._anthropic_error(exc.code,
                                          "upstream %s: %s" % (exc.code, detail))
         except Exception as exc:
+            wall = int((time.time() - t_start) * 1000)
             message = str(exc)
             low = message.lower()
-            status = 503 if ("no account" in low or "no enabled account" in low) else 502
+            status = 503 if ("no account" in low or "no usable account" in low
+                             or "no enabled account" in low) else 502
             record_error(model, status, message,
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="messages", status=status,
+                              latency_ms=wall, stream=want_stream, error=message,
+                              upstream_source=exc)
             if status == 503:
                 message += " - add or enable one at the dashboard (/)"
             return self._anthropic_error(status, message)
@@ -27903,15 +28919,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start,
                     base_body=chat_req, session_key=session_key,
-                    realm=req_realm, effort=effort)
+                    realm=eff_realm, effort=effort)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start,
                 base_body=chat_req, session_key=session_key,
-                realm=req_realm, effort=effort)
+                realm=eff_realm, effort=effort)
 
     def _messages_nonstream_response(self, upstream, model, fp, account, t_start,
                                      base_body=None, session_key=None, realm=None,
                                      effort=None):
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
         try:
             chat_obj = aggregate_stream(upstream, model, None)
             result = chat_to_messages(chat_obj)
@@ -27919,12 +28939,30 @@ class Handler(BaseHTTPRequestHandler):
             record_upstream_usage(upstream, model, chat_obj.get("usage"), stream=False, elapsed_ms=wall,
                          fp=fp, account=account.uid, realm=realm,
                          key=self._key_id(), effort=effort)
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="messages",
+                status=200, latency_ms=wall, stream=False,
+                upstream_source=upstream, upstream_body=base_body,
+                payload=chat_obj,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=result, usage=chat_obj.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return self._json(200, result)
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, "messages upstream error: %s" % exc,
                          elapsed_ms=wall, account=account.uid, realm=realm,
                          key=self._key_id())
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="messages",
+                status=502, latency_ms=wall, stream=False, error=str(exc),
+                upstream_source=upstream, upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return self._anthropic_error(502, "upstream stream error: %s" % exc)
         finally:
             try:
@@ -27944,6 +28982,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         holder = {"usage": None}
         first_ms = None
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
+        tap_client_frames = [] if tap_on else None
         heartbeat = SSEHeartbeat(
             lambda data: (self.wfile.write(data), self.wfile.flush()),
             on_disconnect=lambda: upstream.close())
@@ -27952,6 +28995,12 @@ class Handler(BaseHTTPRequestHandler):
                 for frame in stream_messages_events(upstream, model, holder):
                     if first_ms is None:
                         first_ms = int((time.time() - t_start) * 1000)
+                    if tap_client_frames is not None and frame:
+                        tap_client_frames.append(
+                            frame.decode("utf-8", "replace")
+                            if isinstance(frame, (bytes, bytearray))
+                            else str(frame)
+                        )
                     heartbeat.write(frame)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             try:
@@ -27964,6 +29013,17 @@ class Handler(BaseHTTPRequestHandler):
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
                          fp=fp, account=account.uid, realm=realm,
                          outcome="client_aborted", key=self._key_id(), effort=effort)
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="messages",
+                status=499, latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error="client_aborted", upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
@@ -27972,6 +29032,17 @@ class Handler(BaseHTTPRequestHandler):
                          usage=holder.get("usage"), stream=True,
                          ttft_ms=first_ms, fp=fp, outcome="upstream_aborted",
                          realm=realm, key=self._key_id())
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="messages",
+                status=502, latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error=str(exc), upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             try:
                 heartbeat.write(anthropic_sse_frame("error", {
                     "error": {"type": "api_error", "message": str(exc)}}))
@@ -27989,6 +29060,16 @@ class Handler(BaseHTTPRequestHandler):
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
                      fp=fp, account=account.uid, realm=realm,
                      key=self._key_id(), effort=effort)
+        self._tap_capture(
+            body=base_body or {"model": model}, protocol="messages",
+            status=200, latency_ms=wall, first_token_ms=first_ms, stream=True,
+            upstream_source=upstream, upstream_body=base_body,
+            text=(raw_tap.text() if raw_tap is not None else None),
+            client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+            usage=holder.get("usage"),
+            mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+            account=account, realm=realm,
+        )
         return
 
     def do_POST(self):
@@ -28131,6 +29212,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_panel(path)
         if self._is_panel_route(path) and not self._panel_ok():
             return self._error(401, "panel password required", "invalid_request_error")
+        if path == "/usage/rotate":
+            return self._post_usage_rotate()
+        if path.startswith("/tap/") or path == "/tap":
+            return self._post_tap_route(path)
         # 生视频的取消：路径里带 task id，进不了 MEDIA_POST_PATHS 的精确匹配。
         if path.startswith("/v1/videos/") and path.endswith("/cancel"):
             if not self._authorized():
@@ -28202,6 +29287,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_accounts(path, payload)
         if is_media_route:
             return self._handle_media_post(path, payload)
+        # Snapshot raw client body before model aliases mutate payload["model"].
+        if wb_tap.is_enabled(ACCOUNTS_DIR):
+            self._tap_client_body = wb_tap.snapshot(payload, accounts_dir=ACCOUNTS_DIR)
+        else:
+            self._tap_client_body = None
         try:
             aliases = wb_settings.effective_model_aliases(ACCOUNTS_DIR)
         except Exception:
@@ -28310,15 +29400,15 @@ class Handler(BaseHTTPRequestHandler):
         want_stream = bool(payload.get("stream"))
         model = payload.get("model") or "hy4-preview"
         t_start = time.time()
-        explicit_realm = self._request_realm()
-        req_realm = explicit_realm or CURRENT_REALM
-        if req_realm == "codearts":
+        target_realm, allow_fb, lb_mode = self._resolve_dispatch_realm(
+            payload.get("model"))
+        if target_realm == "codearts":
             blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
             # CodeArts 不走 WorkBuddy 的 build_upstream_body / 账号池：请求体、
             # 超时、错误映射都由 wb_codearts 负责，回程复用下面的处理器。
-            return self._handle_codearts_chat(payload, session_key, req_realm)
+            return self._handle_codearts_chat(payload, session_key, target_realm)
         forwarded = build_upstream_body(payload)
         given = client_effort_of(payload) or payload.get("reasoning") \
             or payload.get("thinking") or payload.get("enable_thinking")
@@ -28335,7 +29425,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         fp = prompt_fingerprint(forwarded.get("messages"))
         try:
-            blocked = self._cross_realm_error(payload.get("model"), req_realm)
+            blocked = self._cross_realm_error(payload.get("model"), target_realm)
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
             banned = self._banned_model_error(payload.get("model"))
@@ -28345,54 +29435,86 @@ class Handler(BaseHTTPRequestHandler):
             if key_blocked:
                 return self._error(400, key_blocked, "invalid_request_error")
             upstream, account, effort = open_upstream_with_fallback(
-                payload, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                payload, session_key=session_key, target_realm=target_realm,
+                allow_realm_fallback=allow_fb, cross_realm_mode=lb_mode,
                 prebuilt_body=forwarded, defer_egress_success=True,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
+            eff_realm = account.realm
         except PinnedAccountError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, exc.status, exc.message[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=exc.account_uid, key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=exc.status,
+                              latency_ms=wall, stream=want_stream, error=exc.message,
+                              upstream_source=exc, upstream_body=forwarded)
             return self._error(exc.status, exc.message, "invalid_request_error")
         except ContentRejected as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 403, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=403,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc, upstream_body=forwarded)
             return self._error(403, "upstream 403: %s" % (exc.detail or "content rejected"),
                                "invalid_request_error")
         except LocalNetworkError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 503, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=503,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc, upstream_body=forwarded)
             return self._error(503, "本机网络不可用：%s - 请检查本机网络/代理后重试"
                                     "（本次不计入账号熔断）" % (exc.detail or "DNS/路由失败"),
                                "invalid_request_error")
         except wb_accounts.TLSVerifyError as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 502, str(exc)[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=502,
+                              latency_ms=wall, stream=want_stream, error=str(exc),
+                              upstream_source=exc, upstream_body=forwarded)
             return self._error(502, str(exc), "invalid_request_error")
         except RateLimited as exc:
+            wall = int((time.time() - t_start) * 1000)
             record_error(model, 429, exc.detail[:200],
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=429,
+                              latency_ms=wall, stream=want_stream, error=exc.detail,
+                              upstream_source=exc, upstream_body=forwarded)
             return self._rate_limited(exc)
         except urllib.error.HTTPError as exc:
+            wall = int((time.time() - t_start) * 1000)
             detail = read_http_error(exc, 600).decode("utf-8", "replace")
             maybe_dump_11_128(exc, detail, "chat", model, fp=fp,
                               stream=want_stream,
                               client_headers=getattr(self, "headers", None))
             record_error(model, exc.code, detail,
-                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         elapsed_ms=wall,
                          account=getattr(exc, "account_uid", None),
                          proxy_slot=getattr(exc, "proxy_slot", None),
                          proxy_exit=getattr(exc, "proxy_exit", None),
                          key=self._key_id())
+            self._tap_capture(body=payload, protocol="chat", status=exc.code,
+                              latency_ms=wall, stream=want_stream, error=detail,
+                              upstream_source=exc, upstream_body=forwarded)
             return self._error(exc.code, f"upstream {exc.code}: {detail}")
         except Exception as exc:
+            wall = int((time.time() - t_start) * 1000)
+            low = str(exc).lower()
+            err_st = 503 if ("no account" in low or "no usable account" in low
+                             or "no enabled account" in low) else 502
+            self._tap_capture(body=payload, protocol="chat", status=err_st,
+                              latency_ms=wall, stream=want_stream, error=str(exc),
+                              upstream_source=exc, upstream_body=forwarded)
             # Only a genuinely empty/cooling pool is a 503. A throttled model
             # is reported as 429 by _rate_limited above instead.
             return upstream_failure_response(self, model, exc, t_start,
@@ -28401,16 +29523,17 @@ class Handler(BaseHTTPRequestHandler):
             def reopen_stream():
                 # Same account, same egress: only the TCP connection is new.
                 return open_upstream(
-                    payload, session_key=session_key, target_realm=req_realm,
+                    payload, session_key=session_key, target_realm=account.realm,
                     prebuilt_body=forwarded, pin_account=account,
                     defer_egress_success=True,
                     **key_open_kwargs(getattr(self, "key_entry", None)))
             if want_stream:
                 return self._chat_stream_response(
                     upstream, model, fp, account, t_start, effort=effort,
-                    reopen=reopen_stream)
+                    reopen=reopen_stream, realm=eff_realm, base_body=forwarded)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort)
+                upstream, model, fp, account, t_start, effort=effort,
+                realm=eff_realm, base_body=forwarded)
 
     def _open_codearts_chat(self, payload, session_key):
         """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model)。"""
@@ -28449,6 +29572,9 @@ class Handler(BaseHTTPRequestHandler):
             status = 502
         record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
                      realm=realm, key=self._key_id())
+        self._tap_capture(body={"model": model}, protocol="chat",
+                          status=status, latency_ms=elapsed, error=str(exc),
+                          realm=realm)
         return self._error(status, str(exc), err_type, reset_at=reset_at)
 
     def _handle_codearts_chat(self, payload, session_key, realm):
@@ -28514,6 +29640,10 @@ class Handler(BaseHTTPRequestHandler):
         record_error(model, status, str(exc)[:200],
                      elapsed_ms=int((time.time() - t_start) * 1000),
                      realm=realm, key=self._key_id())
+        self._tap_capture(body={"model": model}, protocol="messages",
+                          status=status,
+                          latency_ms=int((time.time() - t_start) * 1000),
+                          error=str(exc), realm=realm)
         return self._anthropic_error(status, str(exc), etype, reset_at=reset_at)
 
     def _handle_codearts_messages(self, chat_req, session_key, model, want_stream,
@@ -28535,7 +29665,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
-                              realm=None):
+                              realm=None, base_body=None):
             if not headers_sent:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -28557,23 +29687,18 @@ class Handler(BaseHTTPRequestHandler):
             leak_filter = LeakedToolCallStreamFilter()
             synthesized_calls = False
             pending_finish = None
-            # 写出缓冲：一个读取块里的事件合成一次 write。
-            # wfile 是 wbufsize=0 的**无缓冲**文件（StreamRequestHandler 默认），
-            # 每个 chunk 直接落成一次 sendall —— 一次 syscall 加一次 GIL 交还。
-            # 真机 10 秒 5043 次 sendto，对应约一万次 futex，占全部 futex 的一成。
-            # 攒到「下一个可能阻塞的读之前」再写，不改变任何延迟：块边界就是
-            # socket 里当前已经有的全部字节（见 iter_sse_lines 的 before_read）。
             out_buf = []
             tc_normalizer = StreamToolCallNormalizer()
             data_idle_cap = stream_data_idle_timeout()
             last_data_at = time.monotonic()
+            tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+            raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+            if raw_tap is not None:
+                upstream._wb_tap_raw = raw_tap
+            tap_client_frames = [] if tap_on else None
             heartbeat = SSEHeartbeat(
                 lambda data: (self.wfile.write(data), self.wfile.flush()),
                 on_disconnect=lambda: upstream.close())
-            # Egress accounting is settled when the read finishes, not when the
-            # headers arrive: a stream that dies mid-body must leave a streak
-            # behind (issue #522). retried means this request already had a
-            # failed read; a successful retry does not erase that signal.
             egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
             egress_key = None
             if egress_on:
@@ -28591,7 +29716,10 @@ class Handler(BaseHTTPRequestHandler):
                 if first_ms is None:
                     first_ms = int((time.time() - t_start) * 1000)
                 emitted = True
-                out_buf.append(f"data: {payload}\n\n".encode("utf-8"))
+                line = f"data: {payload}\n\n"
+                if tap_client_frames is not None:
+                    tap_client_frames.append(line)
+                out_buf.append(line.encode("utf-8"))
 
             def release(actions):
                 nonlocal synthesized_calls
@@ -28690,7 +29818,12 @@ class Handler(BaseHTTPRequestHandler):
                         err = json.dumps({"error": {
                             "message": "empty upstream stream",
                             "type": "server_error"}})
-                        heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
+                        frame_err = f"data: {err}\n\n"
+                        if tap_client_frames is not None:
+                            tap_client_frames.append(frame_err)
+                        heartbeat.write(frame_err.encode("utf-8"))
+                    if tap_client_frames is not None:
+                        tap_client_frames.append("data: [DONE]\n\n")
                     heartbeat.write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # Client hung up; abort upstream immediately and account for produced usage.
@@ -28704,6 +29837,17 @@ class Handler(BaseHTTPRequestHandler):
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, account=account.uid, realm=realm,
                              outcome="client_aborted", key=self._key_id(), effort=effort)
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="chat",
+                    status=499, latency_ms=wall, first_token_ms=first_ms,
+                    stream=True, error="client_aborted", upstream_source=upstream,
+                    upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                    usage=last_usage,
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
                 return
             except Exception as exc:
                 # Upstream quit mid-stream (timeout, incomplete read, ...).
@@ -28731,7 +29875,9 @@ class Handler(BaseHTTPRequestHandler):
                             return self._chat_stream_response(
                                 new_upstream, model, fp, new_account, t_start,
                                 effort=new_effort, reopen=None,
-                                headers_sent=True, retried=True, realm=realm)
+                                headers_sent=True, retried=True,
+                                realm=getattr(new_account, "realm", realm) or realm,
+                                base_body=base_body)
                         finally:
                             try:
                                 new_upstream.close()
@@ -28744,6 +29890,17 @@ class Handler(BaseHTTPRequestHandler):
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, outcome="upstream_aborted", realm=realm,
                              key=self._key_id())
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="chat",
+                    status=502, latency_ms=wall, first_token_ms=first_ms,
+                    stream=True, error=str(exc), upstream_source=upstream,
+                    upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                    usage=last_usage,
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
                 try:
                     release(leak_filter.flush())
                     if out_buf:
@@ -28778,29 +29935,63 @@ class Handler(BaseHTTPRequestHandler):
                              usage=last_usage, stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, outcome="failed", realm=realm, key=self._key_id())
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="chat",
+                    status=502, latency_ms=wall, first_token_ms=first_ms,
+                    stream=True, error="upstream stream finished with error",
+                    upstream_source=upstream, upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                    usage=last_usage,
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
             else:
                 record_upstream_usage(upstream, model, last_usage, stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, account=account.uid, realm=realm,
                              key=self._key_id(), effort=effort)
+                self._tap_capture(
+                    body=base_body or {"model": model}, protocol="chat",
+                    status=200, latency_ms=wall, first_token_ms=first_ms,
+                    stream=True, upstream_source=upstream, upstream_body=base_body,
+                    text=(raw_tap.text() if raw_tap is not None else None),
+                    client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                    usage=last_usage,
+                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                    account=account, realm=realm,
+                )
             return
 
     def _chat_nonstream_response(self, upstream, model, fp, account, t_start, effort=None,
-                                 realm=None):
+                                 realm=None, base_body=None):
         egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
         egress_key = None
         if egress_on:
             egress_key = wb_upstream_pool.egress_key(
                 account.chat_base_url() + getattr(account, "chat_path", CHAT_PATH),
                 account.proxy)
+        tap_on = wb_tap.is_enabled(ACCOUNTS_DIR)
+        raw_tap = wb_tap.RawStream(on=True) if tap_on else None
+        if raw_tap is not None:
+            upstream._wb_tap_raw = raw_tap
         try:
             result = aggregate_stream(upstream, model, None)
         except Exception as exc:
+            wall = int((time.time() - t_start) * 1000)
             if egress_on and egress_key:
                 wb_egress.note_transient(egress_key)
-            record_error(model, 502, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
+            record_error(model, 502, str(exc), elapsed_ms=wall,
                          account=account.uid, realm=realm, key=self._key_id())
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="chat",
+                status=502, latency_ms=wall, stream=False, error=str(exc),
+                upstream_source=upstream, upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
             return self._error(502, f"upstream stream error: {exc}")
         finally:
             try:
@@ -28821,6 +30012,16 @@ class Handler(BaseHTTPRequestHandler):
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
                      fp=fp, account=account.uid, realm=realm,
                      key=self._key_id(), effort=effort)
+        self._tap_capture(
+            body=base_body or {"model": model}, protocol="chat",
+            status=200, latency_ms=wall, first_token_ms=first_ms,
+            stream=False, upstream_source=upstream, upstream_body=base_body,
+            payload=result,
+            text=(raw_tap.text() if raw_tap is not None else None),
+            client_response=result, usage=result.get("usage"),
+            mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+            account=account, realm=realm,
+        )
         return self._json(200, result)
 
 def running_version():
@@ -28893,6 +30094,10 @@ def _apply_cli_overrides(args):
     if args.usage_dir:
         USAGE_DIR = os.path.abspath(args.usage_dir)
         USAGE_LOG = os.path.join(USAGE_DIR, "usage.jsonl")
+        try:
+            wb_tap.configure(accounts_dir=ACCOUNTS_DIR, usage_dir=USAGE_DIR)
+        except Exception:
+            pass
         # 事件日志（remaining 预算样本的来源）必须跟着 --usage-dir 走：这个
         # 常量在 import 时按默认目录算过，漏掉它真机上会一直写 ENOENT
         # （2026-10-10 实测 /usr/lib/workbuddy2api/usage/limit-events.jsonl）。
@@ -29030,6 +30235,10 @@ def _bootstrap_runtime(args):
     SYSTEM_PROMPT = args.system_prompt
     if args.accounts_dir:
         ACCOUNTS_DIR = os.path.abspath(args.accounts_dir)
+    try:
+        wb_tap.configure(accounts_dir=ACCOUNTS_DIR, usage_dir=USAGE_DIR)
+    except Exception:
+        pass
     # 日志落库（默认关闭）：在账号池之前初始化，好让「池加载失败」这类最需要
     # 事后留档的启动日志也能进库。关闭时这里只造一个 enabled=False 的空壳，
     # 不建文件、不改日志路径。
@@ -29073,6 +30282,7 @@ def _bootstrap_runtime(args):
     backfill_media_prices()
     POOL = wb_accounts.AccountPool(ACCOUNTS_DIR, log=log)
     POOL.load()
+    POOL.apply_fairness_settings()
     POOL.apply_proxy_slots()
     _bind_pools()
     apply_reserve_credits()

@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 
 import wb_accounts as _accounts
+import wb_activity
 import wb_fingerprint
 import wb_identity
 
@@ -28,6 +29,8 @@ import wb_identity
 CHAT_BASE = wb_identity.CN_CHAT_BASE
 BILL_BASE = "https://www.codebuddy.cn"
 WEB_BASE = "https://www.workbuddy.cn"
+COMPENSATION_STATUS_PATH = "/billing/meter/compensation-status"
+COMPENSATION_CLAIM_PATH = "/billing/meter/claim-compensation"
 #: 本模块只跑国内版，桌面端 UA 与 wb_identity 同一来源，避免两处各写一份
 #: 版本号（国际版 5.8.4 对齐时就是这么漏掉一份的）。
 DESKTOP_UA = wb_identity.DESKTOP_UA_CN
@@ -1984,8 +1987,240 @@ def run_night_growth(account):
             earned = int(m.group(1))
     return {"ok": True, "earned_credit": earned, "logs": logs}
 
+def _safe_int(value, default=0):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def _compensation_eligible(account):
+    if account is None:
+        return False
+    if getattr(account, "realm", "") != "cn":
+        return False
+    if getattr(account, "is_api_key", False):
+        return False
+    uses_ent = getattr(account, "uses_enterprise_billing", None)
+    if callable(uses_ent) and uses_ent():
+        return False
+    return True
+
+
+def compensation_already_claimed(data):
+    """True when upstream compensation-status `data` shows the reward was claimed."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("claimed") is True:
+        return True
+    if data.get("claimed_at") not in (None, "", 0):
+        return True
+    if data.get("claimed_text") not in (None, "", 0):
+        return True
+    return False
+
+
+def _read_http_err_body(exc):
+    raw = getattr(exc, "wb_body", None)
+    if raw is None:
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", "replace")
+    return str(raw or "")
+
+
+def compensation_status(account):
+    """Read-only query of CN activity fault compensation status (no /v2 prefix)."""
+    if not _compensation_eligible(account):
+        return {
+            "ok": True,
+            "skipped": True,
+            "claimed": False,
+            "credit_num": 0,
+            "title": "",
+            "data": {},
+            "msg": "国际版/企业版/API Key无此活动，已跳过",
+        }
+    url = BILL_BASE + COMPENSATION_STATUS_PATH
+    try:
+        payload = _accounts.http_json(
+            url,
+            data=b"{}",
+            method="POST",
+            headers=account.headers("billing"),
+            timeout=15,
+            retries=1,
+            proxy=getattr(account, "proxy", ""),
+        )
+    except urllib.error.HTTPError as exc:
+        raw = _read_http_err_body(exc)
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {}
+        msg = (parsed.get("msg") if isinstance(parsed, dict) and parsed.get("msg") else None) or f"HTTP {exc.code}"
+        return {
+            "ok": False,
+            "skipped": False,
+            "claimed": False,
+            "credit_num": 0,
+            "title": "",
+            "data": parsed if isinstance(parsed, dict) else {},
+            "msg": str(msg)[:200],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "skipped": False,
+            "claimed": False,
+            "credit_num": 0,
+            "title": "",
+            "data": {},
+            "msg": str(exc)[:200],
+        }
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "skipped": False,
+            "claimed": False,
+            "credit_num": 0,
+            "title": "",
+            "data": {},
+            "msg": "invalid response",
+        }
+    if payload.get("code") != 0:
+        return {
+            "ok": False,
+            "skipped": False,
+            "claimed": False,
+            "credit_num": 0,
+            "title": "",
+            "data": payload,
+            "msg": str(payload.get("msg") or f"code={payload.get('code')}")[:200],
+        }
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    claimed = compensation_already_claimed(data)
+    raw_credit = data.get("credit_num") if data.get("credit_num") is not None else data.get("credit")
+    credit_num = _safe_int(raw_credit, 0)
+    title = str(data.get("title") or "")
+    return {
+        "ok": True,
+        "skipped": False,
+        "claimed": claimed,
+        "credit_num": credit_num,
+        "title": title,
+        "data": data,
+        "msg": "补偿已领取" if claimed else ("有可领补偿" if credit_num > 0 else "ok"),
+    }
+
+
+def claim_compensation(account, check_status=True, trigger="manual"):
+    """Check and claim CN activity fault compensation (L2-1)."""
+    if not _compensation_eligible(account):
+        return {
+            "ok": True,
+            "status": "skipped",
+            "credit": 0,
+            "msg": "国际版/企业版/API Key无此活动，已跳过",
+        }
+    if check_status:
+        status_res = compensation_status(account)
+        if not status_res.get("ok"):
+            res = {
+                "ok": False,
+                "status": "failed",
+                "credit": 0,
+                "msg": str(status_res.get("msg") or "查询补偿状态失败")[:200],
+            }
+            wb_activity.record_attempt(account, wb_activity.TASK_COMPENSATION, trigger, res)
+            return res
+        if status_res.get("claimed"):
+            return {
+                "ok": True,
+                "status": "nothing",
+                "credit": 0,
+                "msg": "补偿已领取过",
+            }
+    url = BILL_BASE + COMPENSATION_CLAIM_PATH
+    try:
+        payload = _accounts.http_json(
+            url,
+            data=b"{}",
+            method="POST",
+            headers=account.headers("billing"),
+            timeout=15,
+            retries=1,
+            proxy=getattr(account, "proxy", ""),
+        )
+    except urllib.error.HTTPError as exc:
+        raw = _read_http_err_body(exc)
+        parsed = None
+        try:
+            parsed = json.loads(raw) if raw else None
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and "code" in parsed and parsed.get("code") not in (None, 0):
+            return {
+                "ok": True,
+                "status": "nothing",
+                "credit": 0,
+                "msg": f"无可领补偿（code={parsed.get('code')}）",
+            }
+        msg = (parsed.get("msg") if isinstance(parsed, dict) and parsed.get("msg") else None) or f"HTTP {exc.code}"
+        res = {
+            "ok": False,
+            "status": "failed",
+            "credit": 0,
+            "msg": str(msg)[:200],
+        }
+        wb_activity.record_attempt(account, wb_activity.TASK_COMPENSATION, trigger, res)
+        return res
+    except Exception as exc:
+        res = {
+            "ok": False,
+            "status": "failed",
+            "credit": 0,
+            "msg": str(exc)[:200],
+        }
+        wb_activity.record_attempt(account, wb_activity.TASK_COMPENSATION, trigger, res)
+        return res
+
+    if isinstance(payload, dict) and payload.get("code") == 0:
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        credit = _safe_int(data.get("credit"), 0)
+        if credit > 0:
+            try:
+                account.fetch_credits()
+            except Exception:
+                pass
+        res = {
+            "ok": True,
+            "status": "claimed",
+            "credit": credit,
+            "msg": f"活动补偿领取成功 +{credit} 积分",
+        }
+        wb_activity.record_attempt(account, wb_activity.TASK_COMPENSATION, trigger, res)
+        return res
+
+    code = payload.get("code") if isinstance(payload, dict) else None
+    return {
+        "ok": True,
+        "status": "nothing",
+        "credit": 0,
+        "msg": f"无可领补偿（code={code}）",
+    }
+
+
 def run_streak_bonus(account):
-    """连登管家：补签保连登 -> 礼包/补偿 -> 连登档位兑换 (7d/14d/28d) -> 自动抽奖闭环。
+    """连登管家：补签保连登 -> 新手礼包 -> 连登档位兑换 (7d/14d/28d) -> 自动抽奖闭环。
 
     幂等设计：未解锁/已领/无次数/企业版均安全静默跳过。
     """
@@ -2020,19 +2255,17 @@ def run_streak_bonus(account):
     except Exception as exc:
         _log(f"makeup yesterday failed: {exc}")
 
-    # 1. 尝试领新手礼包与补偿 (每号一次，无则业务错误静默)
+    # 1. 尝试领新手礼包 (每号一次，无则业务错误静默；活动补偿已由 L2-1 独立状态门控接管)
     b_hdrs = account.headers("billing")
-    for path, name in [("/billing/meter/claim-gift", "新手礼包"),
-                       ("/billing/meter/claim-compensation", "活动补偿")]:
-        try:
-            req_g = urllib.request.Request(BILL_BASE + path, data=b"{}", method="POST", headers=b_hdrs)
-            with _accounts.urlopen(req_g, timeout=10, proxy=account.proxy) as resp:
-                d = json.loads(resp.read().decode("utf-8"))
-                if d.get("code") == 0:
-                    cr = (d.get("data") or {}).get("credit", 0)
-                    logs.append(f"领取{name} +{cr}积分")
-        except Exception:
-            pass
+    try:
+        req_g = urllib.request.Request(BILL_BASE + "/billing/meter/claim-gift", data=b"{}", method="POST", headers=b_hdrs)
+        with _accounts.urlopen(req_g, timeout=10, proxy=account.proxy) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+            if d.get("code") == 0:
+                cr = (d.get("data") or {}).get("credit", 0)
+                logs.append(f"领取新手礼包 +{cr}积分")
+    except Exception:
+        pass
 
     # 2. 检查 7d/14d/28d 连登档位兑换
     try:

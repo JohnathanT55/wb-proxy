@@ -2022,6 +2022,7 @@ html:not([data-console-layout="on"]) #btnNavAnalytics {order:5}
 html:not([data-console-layout="on"]) #btnNavAgents {order:6}
 html:not([data-console-layout="on"]) #btnNavSettings {order:7}
 html:not([data-console-layout="on"]) #btnNavLogs {order:8}
+html:not([data-console-layout="on"]) #btnNavTap {order:9}
 html[data-console-layout="on"] #classicTitle {display:none}
 /* 内容区筛选条（账号列表 / 请求列表）：默认布局也要能用。console 那两套样式表
    默认 media="not all"，关掉 console 布局后筛选条既没有外观、又会被上面的规则
@@ -2043,6 +2044,19 @@ html[data-console-layout="on"] #classicTitle {display:none}
   :is(.acct-filterbar,.recent-filterbar) .console-search,
   :is(.acct-filterbar,.recent-filterbar) select{width:100%;max-width:none}
 }
+/* Trace Tap 轨迹抓包页面样式 */
+.tap-grid{display:grid;grid-template-columns:minmax(300px,1.05fr) minmax(360px,1.45fr);gap:14px;align-items:start}
+@media (max-width:980px){.tap-grid{grid-template-columns:1fr}}
+.tap-session-item{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--panel2);cursor:pointer;transition:border-color .15s,background .15s;margin-bottom:8px}
+.tap-session-item:hover{border-color:var(--line-hover);background:var(--panel3)}
+.tap-session-item.active{border-color:var(--accent);background:var(--accent-selected-bg)}
+.tap-turn-row{cursor:pointer}
+.tap-turn-row.active{background:var(--accent-selected-bg)!important}
+.tap-pre{white-space:pre-wrap;word-break:break-word;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.55;max-height:380px;overflow:auto;margin:6px 0 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tap-diff-box{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel2);font-size:12px;margin-top:8px}
+.tap-diff-add{color:var(--accent2)}
+.tap-diff-del{color:var(--bad)}
+.tap-diff-chg{color:var(--warn)}
 </style>
 <script>
 var defaultConsoleLayout = true;
@@ -2236,7 +2250,7 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
   };
 
   // 3. Tab 初始化（与下方主脚本的 MAIN_TABS 保持一致）
-  var TABS = ['overview','gateway','accounts','tasks','media','analytics','agents','settings','logs'];
+  var TABS = ['overview','gateway','accounts','tasks','media','analytics','agents','settings','logs','tap'];
   var fallback = window.__NEXT_UI__ ? 'overview' : 'gateway';
   var pick = null;
   try {
@@ -5864,6 +5878,10 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/></svg>
         <span>日志</span>
       </button>
+      <button type="button" class="next-nav-item" data-next-tab="tap" onclick="nextGo('tap')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        <span>轨迹</span>
+      </button>
     </nav>
     <div class="next-sidebar-foot">
       <a class="next-side-link" href="https://github.com/example/wb-proxy" target="_blank" rel="noopener noreferrer">
@@ -5929,6 +5947,9 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" class="console-nav-link" id="btnNavRequests" onclick="openRecentRequests()">请求记录</button>
       <button class="main-nav-btn" id="btnNavLogs" onclick="switchMainTab('logs')">
         运行日志
+      </button>
+      <button class="main-nav-btn" id="btnNavTap" onclick="switchMainTab('tap')">
+        轨迹
       </button>
     </div>
     <div class="console-nav-group">
@@ -6279,6 +6300,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
     <!-- 打卡按钮与「添加」同排：手机端靠右显示，不再单独占一行。 -->
     <div class="tb-group tb-checkin">
     <button class="sec" id="btnCheckin" onclick="doCheckin(this)" style="display:none">Buddy 加油站签到</button>
+    <button class="sec" id="btnCompensation" onclick="openCompensationModal()" style="display:none" title="查询并领取国内版活动算力补偿（只读查询后按需领取）">算力补偿</button>
     <button class="sec" id="btnDailyChat" onclick="doDailyChat(this)" style="display:none">每日活跃打卡 (国际版)</button>
     <!-- 网页通道打卡按钮不再上屏（2026-10-10 起）：网页通道那一步已经由设置里的
          「国际版每日活跃打卡」自动带在「每日活跃打卡」里，手动补跑走
@@ -6329,6 +6351,8 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
     <button class="sec" id="btnBulkDisable" onclick="setAll(false, this)" title="有勾选时只停用勾选的账号，没有勾选时停用当前筛选结果的全部账号">停用</button>
     <button class="sec danger" id="btnBulkDelete" onclick="deleteAccounts(this)" title="有勾选时删除勾选的账号，没有勾选时删除当前筛选结果的全部账号；此操作不可撤销">删除</button>
     </span>
+    <button class="sec" id="btnBulkSkipTasksOn" onclick="setAllSkipTasks(true, this)" title="勾选或当前筛选的账号设为「只转发/跳过任务」：跳过签到、旅行、每日活跃与补偿任务，但保持正常 API 转发与 Token 保活">只转发(跳过任务)</button>
+    <button class="sec" id="btnBulkSkipTasksOff" onclick="setAllSkipTasks(false, this)" title="恢复勾选或当前筛选的账号参与签到与日常成长任务">恢复任务</button>
     <button class="sec" onclick="setCurrentGroup(true, this)">当前分组启用</button>
     <button class="sec" onclick="setCurrentGroup(false, this)">当前分组停用</button>
     <!-- 分组视图只换看法；分组本身仍在每行的「分组」chip 上设置。 -->
@@ -6371,6 +6395,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <option value="">全部任务</option>
           <option value="checkin">国内版签到</option>
           <option value="daily_chat">国际版每日活跃</option>
+          <option value="compensation">算力补偿</option>
         </select>
         <select id="activityResult" class="slot-select" onchange="loadActivityBoard()" aria-label="结果">
           <option value="">全部结果</option>
@@ -6901,13 +6926,13 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
     </div>
     <!-- 二级分类胶囊导航 -->
     <div id="settingsCatBar" class="settings-cat-bar">
-      <button type="button" class="settings-cat-btn active" data-cat="all" onclick="filterSettingsCategory('all')">全部 <span class="cat-count">37</span></button>
+      <button type="button" class="settings-cat-btn active" data-cat="all" onclick="filterSettingsCategory('all')">全部 <span class="cat-count">43</span></button>
       <button type="button" class="settings-cat-btn" data-cat="access" onclick="filterSettingsCategory('access')">🔑 访问与密钥 <span class="cat-count">6</span></button>
-      <button type="button" class="settings-cat-btn" data-cat="models" onclick="filterSettingsCategory('models')">🤖 模型与调度 <span class="cat-count">10</span></button>
+      <button type="button" class="settings-cat-btn" data-cat="models" onclick="filterSettingsCategory('models')">🤖 模型与调度 <span class="cat-count">11</span></button>
       <button type="button" class="settings-cat-btn" data-cat="limits" onclick="filterSettingsCategory('limits')">🛡️ 限额与并发 <span class="cat-count">4</span></button>
-      <button type="button" class="settings-cat-btn" data-cat="network" onclick="filterSettingsCategory('network')">🌐 出口与网络 <span class="cat-count">8</span></button>
-      <button type="button" class="settings-cat-btn" data-cat="tasks" onclick="filterSettingsCategory('tasks')">⏰ 自动化 <span class="cat-count">3</span></button>
-      <button type="button" class="settings-cat-btn" data-cat="system" onclick="filterSettingsCategory('system')">🛠️ 计费与运维 <span class="cat-count">6</span></button>
+      <button type="button" class="settings-cat-btn" data-cat="network" onclick="filterSettingsCategory('network')">🌐 出口与网络 <span class="cat-count">10</span></button>
+      <button type="button" class="settings-cat-btn" data-cat="tasks" onclick="filterSettingsCategory('tasks')">⏰ 自动化 <span class="cat-count">4</span></button>
+      <button type="button" class="settings-cat-btn" data-cat="system" onclick="filterSettingsCategory('system')">🛠️ 计费与运维 <span class="cat-count">8</span></button>
     </div>
 
     <!-- 左侧导航由 initPageNav() 扫描本页的 section 自动生成，
@@ -7696,6 +7721,24 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <section data-cat="tasks">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
           <div>
+            <h2 style="margin:0">算力故障补偿自动领取 <em id="setCompensationAutoClaimState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              默认开启：后台巡检时自动为国内版个人号（且未启用 <code>skip_tasks</code>）查询活动故障补偿并在有可领额度时自动领取。可在账号列表随时手动只读查询或领取。
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px">
+              <input id="setCompensationAutoClaim" type="checkbox" checked style="width:16px;height:16px">
+              自动检查并领取故障补偿
+            </label>
+            <button onclick="saveCompensationAutoClaim(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-cat="tasks">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
             <h2 style="margin:0">本地网络工具 <em id="setLocalWebToolsState"></em></h2>
             <div style="font-size:12px;color:var(--dim);margin-top:4px">
               部分客户端（如 Codex App）会宣告 web_search / web_fetch 这类服务端工具，而上游没有对应的执行器：声明送上去，模型看到工具却没有执行器，客户端最后只拿到一句 unsupported call。开启后由本网关代跑——把声明换成自己的同名函数，在本地执行（搜索按 DuckDuckGo → Bing → Wikipedia → Stack Overflow → Google News 的顺序自动轮换，抓页面抓这个 URL）再把结果喂回模型。默认关闭，关闭时声明原样透传，客户端自己声明的搜索工具照常拿到调用。
@@ -7735,6 +7778,34 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         </div>
       </section>
 
+      <section data-cat="models">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0">成本账本与空闲加权调度 <em id="setFairnessState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              成本账本按「每请求平均积分」评估账号×模型成本（自动跳过 &lt;50 token 的探针请求与单次 0 积分样本，默认开启）；空闲加权随账号闲置时长平滑增加调度权重，防止低权/新号长期饥饿。
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px">
+              <input id="setCostLedgerEnabled" type="checkbox" checked style="width:16px;height:16px">
+              启用成本账本
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim)">
+              空闲加权/小时 (0=关闭)
+              <input id="setIdleWeightPerHour" type="number" min="0" max="100" step="0.1" value="0.5"
+                     style="width:110px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--fg);font:inherit">
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim)">
+              空闲加权上限
+              <input id="setIdleWeightMax" type="number" min="0" max="1000" step="0.5" value="5"
+                     style="width:110px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--fg);font:inherit">
+            </label>
+            <button onclick="saveFairnessSettings(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
       <section data-cat="network">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
           <div>
@@ -7752,6 +7823,54 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
               启用跨出口回退
             </label>
             <button onclick="saveRealmFallback(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-cat="network">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0">裸模型名跨域负载均衡 <em id="setCrossRealmModeState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              控制未显式指定出口的裸模型请求（如直接传 <code>deepseek-v4.1-flash</code>）如何在国内版（CN）与国际版（Intl）之间调度。默认 <b>off</b>（仅走当前默认出口，并受上方「跨出口回退」控制）。
+            </div>
+            <div style="font-size:12px;color:var(--warn);margin-top:4px">
+              优先级说明：<b>Key 绑定出口</b>、显式请求头 <code>X-Realm</code> / <code>?realm=</code> 以及固定账号路由 <code>/u/&lt;ref&gt;/</code> 始终优先并锁定对应出口，不受本开关覆盖；独占模型（如 <code>gpt-*</code> / <code>deepseek-v4-pro</code>）在 <code>merge</code>/<code>cn_first</code> 下直接路由到对应独占区。<code>merge</code> 会将 CN 与 Intl 账号合并选号（此时「跨出口回退」自动冗余）；<code>cn_first</code> 先尝试 CN，遇限流/无可用号时自动溢出到 Intl（不会反向回流）。
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <select id="setCrossRealmMode" style="min-width:220px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+              <option value="off">off · 关闭（沿用默认出口 + 单向回退）</option>
+              <option value="merge">merge · 合并双区账号池共同选号</option>
+              <option value="cn_first">cn_first · 国内优先，限流/无号溢出国际</option>
+            </select>
+            <button onclick="saveCrossRealmMode(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-cat="network">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0">热配置指纹清洗规则 <em id="setSanitizeExtraState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              无需重启容器即可热生效的渠道特征词与替换规则（仅作用于 <code>system</code>/<code>developer</code>/<code>assistant</code> 角色文本，不改写用户提问）。
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <button onclick="saveSanitizeExtra(this)">保存规则</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">额外特征词（<code>sanitize_extra_features</code>，每行一条）</div>
+            <textarea id="setSanitizeExtraFeatures" class="mono" rows="4" placeholder="例如：&#10;SomeClientBrand&#10;AnotherMarker"
+                      style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--fg);font-size:12px;resize:vertical"></textarea>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">额外替换规则（<code>sanitize_extra_rewrites</code>，支持 JSON 二维数组 <code>[["旧词","新词"]]</code> 或每行 <code>旧词 =&gt; 新词</code>）</div>
+            <textarea id="setSanitizeExtraRewrites" class="mono" rows="4" placeholder='[["OldBrand", "Assistant"], ["SecretTag", ""]]&#10;或每行：OldBrand => Assistant'
+                      style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--fg);font-size:12px;resize:vertical"></textarea>
           </div>
         </div>
       </section>
@@ -7938,6 +8057,76 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
               启用更稳的会话键
             </label>
             <button onclick="saveAffinityStableKey(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-cat="system">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0">用量日志轮转治理 <em id="setUsageGovState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              自动将膨胀的 <span class="mono">usage.jsonl</span> 按大小或天数原子轮转、gzip 压缩归档到 <span class="mono">archive/</span>，并清理超出保留窗口的旧归档（<code>0</code> 表示关闭对应维度限制）。历史统计与聚合 checkpoint 会无缝兼容已归档片段。
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <button onclick="saveUsageGovSettings(this)">保存策略</button>
+            <button class="sec" onclick="refreshUsageGovernance(true)">刷新状态</button>
+            <button class="sec" onclick="triggerUsageRotateNow(this)">立即轮转归档</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px">
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单文件轮转阈值 (MB, 0=不限)</div>
+            <input id="setUsageRotateMaxMB" type="number" min="0" max="2048" step="1" value="32"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单文件最长天数 (天, 0=不限)</div>
+            <input id="setUsageRotateMaxDays" type="number" min="0" max="3650" step="1" value="7"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">归档保留天数 (天, 0=永久)</div>
+            <input id="setUsageArchiveKeepDays" type="number" min="0" max="3650" step="1" value="30"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+          </div>
+        </div>
+        <div id="setUsageGovStatus" style="font-size:12px;color:var(--dim);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px">正在读取用量日志治理状态…</div>
+      </section>
+
+      <section data-cat="system">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0">轨迹抓包回放 (Trace Tap) <em id="setTapQuickState"></em></h2>
+            <div style="font-size:12px;color:var(--dim);margin-top:4px">
+              按需开启请求/响应轨迹抓包，默认关闭（关闭时零拷贝、零 SQLite 开销）。落盘前自动脱敏请求头、查询串和正文中的密钥/Token。
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px">
+              <input id="setTapEnabled" type="checkbox" style="width:16px;height:16px">
+              启用 Trace Tap
+            </label>
+            <button onclick="saveTapQuickSettings(this)">保存</button>
+            <button class="sec" onclick="switchMainTab('tap')">打开轨迹页签</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单条正文上限 (字节, 4096–8388608)</div>
+            <input id="setTapMaxBody" type="number" min="4096" max="8388608" step="4096" value="524288"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">保留天数 (1–90)</div>
+            <input id="setTapRetentionDays" type="number" min="1" max="90" step="1" value="7"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">最大会话数 (10–5000)</div>
+            <input id="setTapMaxSessions" type="number" min="10" max="5000" step="10" value="300"
+                   style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
           </div>
         </div>
       </section>
@@ -8232,6 +8421,97 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
     </div>
   </div>
 
+  <div id="pageTap" class="main-page">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:12px">
+      <div>
+        <h2 style="margin:0;font-size:17px;color:var(--fg);font-family:var(--serif);font-weight:600;letter-spacing:.02em">轨迹抓包回放 (Trace Tap)</h2>
+        <div style="font-size:12px;color:var(--dim);margin-top:4px">记录客户端视角与网关改写后的出站请求/响应、SSE 重建输出及轮次结构化 Diff；默认关闭，落盘前自动脱敏所有密钥与授权头。</div>
+      </div>
+      <div id="tapStatsBadge" style="font-size:12px;color:var(--dim)">—</div>
+    </div>
+
+    <section>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label class="switch" style="min-height:32px">
+            <input id="tapCfgEnabled" type="checkbox">
+            <span class="switch-track"></span>
+            <span>启用 Trace Tap</span>
+          </label>
+          <label style="font-size:12px;color:var(--dim);display:inline-flex;align-items:center;gap:5px">
+            正文上限(B)
+            <input id="tapCfgMaxBody" type="number" min="4096" max="8388608" step="4096" value="524288"
+                   style="width:105px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px;color:var(--fg);font:inherit">
+          </label>
+          <label style="font-size:12px;color:var(--dim);display:inline-flex;align-items:center;gap:5px">
+            保留天数
+            <input id="tapCfgRetentionDays" type="number" min="1" max="90" step="1" value="7"
+                   style="width:68px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px;color:var(--fg);font:inherit">
+          </label>
+          <label style="font-size:12px;color:var(--dim);display:inline-flex;align-items:center;gap:5px">
+            会话上限
+            <input id="tapCfgMaxSessions" type="number" min="10" max="5000" step="10" value="300"
+                   style="width:80px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px;color:var(--fg);font:inherit">
+          </label>
+          <button onclick="saveTapTabConfig(this)">保存配置</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="sec" onclick="pruneTapData(this)">立即清理过期</button>
+          <button class="danger" onclick="clearTapData(this)">清空全部轨迹</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="console-filterbar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <input id="tapFilterQ" class="console-search" type="search" placeholder="搜索模型、指纹或首条用户消息…"
+               onkeydown="if(event.key==='Enter'){ TAP_STATE.page=1; loadTapSessions(); }"
+               style="flex:1 1 200px;min-width:160px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--fg);font:inherit;font-size:12px">
+        <select id="tapFilterClient" onchange="TAP_STATE.page=1;loadTapSessions()" class="slot-select">
+          <option value="all">全部客户端</option>
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+          <option value="dsh">dsh</option>
+          <option value="cursor">cursor</option>
+          <option value="vscode">vscode</option>
+          <option value="cli">cli</option>
+          <option value="unknown">unknown</option>
+        </select>
+        <select id="tapFilterDays" onchange="TAP_STATE.page=1;loadTapSessions()" class="slot-select">
+          <option value="">全部时间</option>
+          <option value="1">近 1 天</option>
+          <option value="7" selected>近 7 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);cursor:pointer">
+          <input id="tapFilterIncludeAux" type="checkbox" onchange="TAP_STATE.page=1;loadTapSessions()">
+          含标题/摘要辅助请求
+        </label>
+        <button class="sec mini" onclick="TAP_STATE.page=1;loadTapSessions()">搜索 / 刷新</button>
+      </div>
+
+      <div class="tap-grid">
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <h3 style="margin:0;font-size:13px;color:var(--dim)">会话列表 <span id="tapSessionsCount"></span></h3>
+            <div style="display:inline-flex;gap:6px;align-items:center">
+              <button class="sec mini" id="btnTapPrev" onclick="changeTapPage(-1)" disabled>上一页</button>
+              <span id="tapPageLabel" style="font-size:12px;color:var(--dim)">1</span>
+              <button class="sec mini" id="btnTapNext" onclick="changeTapPage(1)" disabled>下一页</button>
+            </div>
+          </div>
+          <div id="tapSessionList"><div class="empty">加载中…</div></div>
+        </div>
+
+        <div>
+          <div id="tapDetailPane">
+            <div class="empty">在左侧选择一个会话查看请求轮次、双视角详情与结构化 Diff。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
   <footer>每 5 秒自动刷新 · 数据来自本机反代 <span class="mono" id="logfile"></span></footer>
 </main>
 </div><!-- /console-shell -->
@@ -8285,6 +8565,10 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" class="next-more-item" data-next-tab="logs" onclick="nextGo('logs')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/></svg>
         <span>日志</span>
+      </button>
+      <button type="button" class="next-more-item" data-next-tab="tap" onclick="nextGo('tap')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        <span>轨迹</span>
       </button>
     </div>
     <div class="next-more-sep"></div>
@@ -8350,6 +8634,20 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <option value="">直连（不走代理槽）</option>
         </select>
         <div class="hint" id="loginProxyHint" style="margin-top:6px"></div>
+      </div>
+      <div id="loginRegionBox" style="display:none;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:16px">
+        <div style="font-size:12px;color:var(--dim);margin-bottom:8px;font-weight:600">国际版账号地区（可选；入池后自动完成地区注册与 Trial 激活）：</div>
+        <select id="loginRegionSelect" onchange="restartLogin()" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font-size:13px">
+          <option value="">自动检测 / 暂不指定</option>
+          <option value="HK">HK · 中国香港</option>
+          <option value="MO">MO · 中国澳门</option>
+          <option value="SG">SG · 新加坡</option>
+          <option value="TH">TH · 泰国</option>
+          <option value="PH">PH · 菲律宾</option>
+          <option value="MY">MY · 马来西亚</option>
+          <option value="ID">ID · 印度尼西亚</option>
+        </select>
+        <div class="hint" style="margin-top:6px">若新注册国际号遇 <code>region required</code>，网关将自动提交所选地区并尝试激活一次性 Trial 加油包。</div>
       </div>
       <div class="step" id="step1"><div class="n">1</div><div class="t" id="step1Text">正在申请授权登录链接…</div></div>
       <div class="step" id="step2"><div class="n">2</div><div class="t">在浏览器里打开下方链接并完成登录授权</div></div>
@@ -8637,6 +8935,52 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
   </div>
 </div>
 
+<div class="modal-mask" id="compensationModal" onclick="if(event.target===this) closeCompensationModal()">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,95vw);max-height:90vh;display:flex;flex-direction:column">
+    <div class="modal-hd">
+      <h2 id="compModalTitle">国内版算力故障补偿</h2>
+      <button class="modal-x" onclick="closeCompensationModal()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd" style="overflow-y:auto;flex:1">
+      <div class="hint" style="margin-top:0">先通过只读接口 <code>GET /accounts/compensation</code> 查询资格与状态，确认后再点击领取。</div>
+      <div id="compModalBody"><div class="empty">正在查询补偿状态…</div></div>
+    </div>
+    <div class="modal-ft">
+      <button class="sec" id="btnCompRefresh" onclick="refreshCompensationModal(this)">重新查询（只读）</button>
+      <button id="btnCompClaim" onclick="claimCompensationModal(this)">立即领取补偿</button>
+      <span style="flex:1"></span>
+      <button class="sec" onclick="closeCompensationModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="regionModal" onclick="if(event.target===this) closeRegionModal()">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(600px,95vw);max-height:90vh;display:flex;flex-direction:column">
+    <div class="modal-hd">
+      <h2 id="regionModalTitle">国际版地区注册与 Trial 激活</h2>
+      <button class="modal-x" onclick="closeRegionModal()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd" style="overflow-y:auto;flex:1">
+      <div id="regionModalStatus" style="font-size:12.5px;line-height:1.7;margin-bottom:12px">正在查询地区状态…</div>
+      <div style="background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px">
+        <div style="font-size:12px;color:var(--dim);margin-bottom:6px;font-weight:600">选择要提交的国际版地区：</div>
+        <select id="regionModalSelect" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font-size:13px"></select>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin-top:10px;cursor:pointer">
+          <input id="regionModalClaimTrial" type="checkbox" checked style="width:15px;height:15px">
+          提交地区后同时激活一次性 Trial 加油包
+        </label>
+      </div>
+      <div id="regionModalResult" style="margin-top:10px;font-size:12.5px"></div>
+    </div>
+    <div class="modal-ft">
+      <button class="sec" id="btnRegionTrialOnly" onclick="claimTrialOnlyFromModal(this)">仅领取 Trial</button>
+      <button id="btnRegionSubmit" onclick="submitRegionFromModal(this)">提交地区</button>
+      <span style="flex:1"></span>
+      <button class="sec" onclick="closeRegionModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let loginState = null, loginTimer = null;
 
@@ -8702,6 +9046,8 @@ async function triggerLoginForSelectedRealm(){
   const checkedRadio = document.querySelector('input[name="loginRealm"]:checked');
   const realm = checkedRadio ? checkedRadio.value : (window.VIEW_REALM || "intl");
   const isCn = (realm === "cn");
+  const regionBox = document.getElementById("loginRegionBox");
+  if(regionBox) regionBox.style.display = isCn ? "none" : "";
 
   if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
   if(loginState){ postJSON("/accounts/login/cancel", {state: loginState}).catch(()=>{}); loginState = null; }
@@ -8724,7 +9070,11 @@ async function triggerLoginForSelectedRealm(){
   try{
     const proxySel = document.getElementById("loginProxySlot");
     const proxySlot = proxySel ? proxySel.value : "";
-    const r = await postJSON("/accounts/login/start", {platform: "CLI", realm: realm, proxySlot: proxySlot});
+    const regSel = document.getElementById("loginRegionSelect");
+    const region = (!isCn && regSel && regSel.value) ? regSel.value : "";
+    const startBody = {platform: "CLI", realm: realm, proxySlot: proxySlot};
+    if(region) startBody.region = region;
+    const r = await postJSON("/accounts/login/start", startBody);
     loginState = r.state;
     const ph = document.getElementById("loginProxyHint");
     // r.proxy 只有 host:port（后端已去掉用户名密码）。
@@ -8765,11 +9115,15 @@ async function pollLogin(){
     if(statusBox) statusBox.textContent = r.message || r.status;
     if(r.status === "ok"){
       if(s3) s3.className = "step done";
-      if(statusBox) statusBox.textContent = "登录成功：" + (r.account && r.account.nickname) + " 已加入账号池";
+      let okMsg = "登录成功：" + (r.account && r.account.nickname) + " 已加入账号池";
+      if(r.regionStatus && r.regionStatus.msg){
+        okMsg += " · 地区/Trial: " + r.regionStatus.msg;
+      }
+      if(statusBox) statusBox.textContent = okMsg;
       if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
       loginState = null;
       await loadAccounts();
-      setTimeout(closeLogin, 1200);
+      setTimeout(closeLogin, 1500);
       if(r.account && r.account.uid && r.account.realm === 'cn' && taskActive(r.account)){
         await offerCnTasksAfterImport([r.account.uid]);
       }
@@ -8890,6 +9244,8 @@ function updateUI(){
 
   const btnCheckin = document.getElementById("btnCheckin");
   if(btnCheckin) btnCheckin.style.display = (window.VIEW_REALM === "cn" ? "inline-block" : "none");
+  const btnComp = document.getElementById("btnCompensation");
+  if(btnComp) btnComp.style.display = (window.VIEW_REALM === "cn" ? "inline-block" : "none");
   const btnDailyChat = document.getElementById("btnDailyChat");
   if(btnDailyChat) btnDailyChat.style.display = (window.VIEW_REALM === "intl" ? "inline-block" : "none");
   // btnDailyChatWeb 不上屏（见按钮上的注释），所以这里不再按视图显隐它。
@@ -10048,7 +10404,9 @@ async function switchGrowthAccount(uid){
 /* Task participation: `tasksEnabled` is authoritative; older gateways do
  * not send it, so fall back to `enabled`. */
 function taskActive(a){
-  return !!a && (a.tasksEnabled !== undefined ? !!a.tasksEnabled : !!a.enabled);
+  if(!a) return false;
+  if(a.skip_tasks === true) return false;
+  return a.tasksEnabled !== undefined ? !!a.tasksEnabled : !!a.enabled;
 }
 
 /* ── 自动化页的账号选择器 ─────────────────────────────────────────────
@@ -11691,6 +12049,16 @@ async function postJSON(url, body){
   if(!r.ok) throw new Error((parsed.error && parsed.error.message) || r.status);
   return parsed;
 }
+async function deleteJSON(url){
+  if(GATEWAY_DOWN) throw new Error('服务已关闭');
+  const r = await fetch(url, {method:'DELETE', headers: authHeaders()});
+  const t = await r.text();
+  let parsed = {};
+  try { parsed = t ? JSON.parse(t) : {}; } catch(e) { parsed = {raw: t}; }
+  if(r.status === 401 || r.status === 403){ panelSessionLost(); throw new Error('unauthorized'); }
+  if(!r.ok) throw new Error((parsed.error && parsed.error.message) || r.status);
+  return parsed;
+}
 function toast(msg, kind){
   console.log('[wb]', msg);
   // An expired session already raised the gate; a toast per failing poll
@@ -12309,8 +12677,14 @@ function accountRow(a){
   // 有续行时给账号行打 has-alert：两行是同一块内容，中间不该有分割线（见 CSS）。
   const alertRows = coolRow(a) + limitRow(a);
   // 任务开关：桌面在 chip 行，窄屏在「今日活动」行。两处共用这一份 HTML。
+  const isSkipTasks = (a.skip_tasks !== undefined) ? !!a.skip_tasks : !a.tasksEnabled;
   const taskChip = (a.apiKey ? ''
-    : '<span class="badge mini ' + (a.tasksEnabled ? 'ok' : 'off') + '" style="cursor:pointer" title="参与签到 / 成长任务 / 连登管家 / 猫猫旅行 / 国际版活跃；与 API 取号无关，点一下切换" onclick="toggleAccountTasks(&quot;' + uidAttr + '&quot;,' + (!a.tasksEnabled) + ')">任务' + (a.tasksEnabled ? '开' : '关') + '</span>');
+    : '<span class="badge mini ' + (isSkipTasks ? 'warn' : 'ok') + '" style="cursor:pointer"'
+      + ' title="' + (isSkipTasks
+          ? '当前为「只转发 / 跳过任务」：跳过签到、旅行、每日活跃与补偿任务，API 转发与 Token 保活照常运行；点一下恢复参与任务'
+          : '当前参与签到 / 成长任务 / 猫猫旅行 / 每日活跃 / 补偿任务；点一下切换为「只转发/跳过任务」（保持转发与保活）') + '"'
+      + ' onclick="toggleAccountTasks(&quot;' + uidAttr + '&quot;,' + (isSkipTasks ? 'true' : 'false') + ')">'
+      + (isSkipTasks ? '只转发·跳过任务' : '任务开') + '</span>');
   return '<tr' + (alertRows ? ' class="has-alert"' : '') + '>'
     // 勾选列：固定在最左侧，表头有全选框。批量操作（刷新 / 测试 / 启停 /
     // 挪号池）都以勾选为准，所以这一列始终渲染。
@@ -12390,6 +12764,11 @@ function accountRow(a){
           ? '<button class="bad mini" onclick="openLoginModal(&quot;' + realmAttr + '&quot;)" title="凭证已失效，点击重新扫码授权并自动更新该账号">重新登录</button>'
           : '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新凭证</button>')
     +     '<button class="sec mini" onclick="syncProfile(&quot;' + uidAttr + '&quot;, this)" title="从 Web 控制台同步最新昵称（改名后免重登）">同步昵称</button>'
+    +     (a.realm === 'cn' && !a.apiKey
+            ? '<button class="sec mini" onclick="openCompensationModal(&quot;' + uidAttr + '&quot;)" title="只读查询并按需领取国内版算力故障补偿">补偿</button>'
+            : (a.realm === 'intl' && !a.apiKey
+                ? '<button class="sec mini" onclick="openRegionModal(&quot;' + uidAttr + '&quot;)" title="查看/提交国际版地区并激活一次性 Trial 包">地区/Trial</button>'
+                : ''))
     +     '<button class="sec mini" onclick="exportOne(&quot;' + uidAttr + '&quot;)">导出</button>'
     +   '</div>'
     +   '<div class="acct-actions-row">'
@@ -12771,7 +13150,7 @@ const ACTIVITY_MAX_LIMIT = 1000;
 let ACTIVITY_LIMIT = ACTIVITY_PAGE;
 let ACTIVITY_LOADING = false;
 
-const ACTIVITY_TASK_LABEL = {checkin: '国内版签到', daily_chat: '国际版每日活跃'};
+const ACTIVITY_TASK_LABEL = {checkin: '国内版签到', daily_chat: '国际版每日活跃', compensation: '算力补偿'};
 function activityTaskLabel(r){
   if(r && r.task === 'checkin' && r.realm === 'codearts') return 'CodeArts 签到';
   return ACTIVITY_TASK_LABEL[r.task] || r.task || '—';
@@ -13407,12 +13786,227 @@ async function toggleAccountPoolScope(uid, toMedia){
   }
 }
 async function toggleAccountTasks(uid, enable){
+  const skipTasks = !enable;
   try{
-    await postJSON('/accounts/set', {uid: uid, tasksEnabled: enable});
+    await postJSON('/accounts/set', {uid: uid, skip_tasks: skipTasks});
     await loadAccounts();
-    toast(enable ? '该账号已参与任务' : '该账号已停止任务', 'ok');
+    toast(skipTasks ? '已设为「只转发 / 跳过任务」（转发与保活照常运行）' : '已恢复参与成长与签到任务', 'ok');
   }catch(e){
     toast('操作失败: ' + e.message, 'bad');
+  }
+}
+
+async function setAllSkipTasks(skipTasks, btn){
+  const scope = acctScopeUids();
+  if(!scope.uids.length){ toast('当前没有可操作的账号', 'warn'); return; }
+  if(btn) btn.disabled = true;
+  try{
+    await postJSON('/accounts/set-all', {skip_tasks: !!skipTasks, uids: scope.uids});
+    await loadAccounts();
+    toast((skipTasks ? '已将 ' : '已恢复 ') + scope.uids.length + ' 个账号'
+          + (skipTasks ? '设为「只转发/跳过任务」（转发与保活照常）' : '参与日常任务'), 'ok');
+  }catch(e){
+    toast('批量操作失败: ' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+let COMP_MODAL_UID = '';
+function closeCompensationModal(){
+  const m = document.getElementById('compensationModal');
+  if(m) m.classList.remove('show');
+}
+async function openCompensationModal(uid){
+  COMP_MODAL_UID = uid ? String(uid) : '';
+  const m = document.getElementById('compensationModal');
+  const title = document.getElementById('compModalTitle');
+  const claimBtn = document.getElementById('btnCompClaim');
+  if(title){
+    const acc = COMP_MODAL_UID ? (window.ACCOUNTS || []).find(a => a.uid === COMP_MODAL_UID) : null;
+    title.textContent = COMP_MODAL_UID
+      ? ('国内版算力故障补偿 · ' + (acc ? (acc.nickname || COMP_MODAL_UID.slice(0, 8)) : COMP_MODAL_UID.slice(0, 8)))
+      : '国内版算力故障补偿（批量）';
+  }
+  if(claimBtn) claimBtn.textContent = COMP_MODAL_UID ? '领取该账号补偿' : '一键领取全部可用补偿';
+  if(m) m.classList.add('show');
+  await refreshCompensationModal();
+}
+async function refreshCompensationModal(btn){
+  const body = document.getElementById('compModalBody');
+  if(body) body.innerHTML = '<div class="empty">正在查询补偿状态（只读）…</div>';
+  if(btn) btn.disabled = true;
+  try{
+    const url = COMP_MODAL_UID
+      ? ('/accounts/compensation?uid=' + encodeURIComponent(COMP_MODAL_UID))
+      : '/accounts/compensation';
+    const r = await getJSON(url);
+    const rows = Array.isArray(r.results) ? r.results : [];
+    if(!rows.length){
+      if(body) body.innerHTML = '<div class="empty">未找到符合条件的国内版个人账号</div>';
+      return;
+    }
+    const html = '<div class="table-wrap"><table class="data-cards"><thead><tr>'
+      + '<th style="text-align:left">账号</th>'
+      + '<th style="text-align:center">状态</th>'
+      + '<th style="text-align:right">补偿积分</th>'
+      + '<th style="text-align:left">活动/说明</th>'
+      + '</tr></thead><tbody>'
+      + rows.map(row => {
+          const name = row.nickname || String(row.uid || '').slice(0, 8);
+          const badge = row.skipped
+            ? '<span class="badge off">已跳过</span>'
+            : (!row.ok
+                ? '<span class="badge bad">查询失败</span>'
+                : (row.claimed
+                    ? '<span class="badge ok">已领取</span>'
+                    : (Number(row.credit_num || 0) > 0
+                        ? '<span class="badge warn">可领取</span>'
+                        : '<span class="badge off">无待领</span>')));
+          const detail = [row.title, row.msg].filter(Boolean).join(' · ');
+          return '<tr>'
+            + '<td style="text-align:left" data-label="账号"><b>' + esc(name) + '</b> <span class="mono" style="font-size:11px;color:var(--dim)">' + esc(String(row.uid || '').slice(0, 8)) + '</span></td>'
+            + '<td style="text-align:center" data-label="状态">' + badge + '</td>'
+            + '<td style="text-align:right" data-label="补偿积分">' + esc(row.credit_num != null ? row.credit_num : 0) + '</td>'
+            + '<td style="text-align:left" data-label="说明">' + esc(detail || '—') + '</td>'
+            + '</tr>';
+        }).join('')
+      + '</tbody></table></div>';
+    if(body) body.innerHTML = html;
+  }catch(e){
+    if(body) body.innerHTML = '<div class="empty" style="color:var(--bad)">查询失败: ' + esc(e.message) + '</div>';
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+async function claimCompensationModal(btn){
+  if(btn) btn.disabled = true;
+  const ot = btn ? btn.textContent : '';
+  if(btn) btn.textContent = '领取中…';
+  try{
+    const payload = COMP_MODAL_UID ? {uid: COMP_MODAL_UID} : {};
+    const r = await postJSON('/accounts/compensation/claim', payload);
+    const sum = r.summary || {};
+    const rows = Array.isArray(r.results) ? r.results : [];
+    const body = document.getElementById('compModalBody');
+    if(body && rows.length){
+      body.innerHTML = '<div style="margin-bottom:10px;font-size:12.5px">领取汇总：成功 <b>' + esc(sum.claimed || 0)
+        + '</b> · 无需领取 <b>' + esc(sum.nothing || 0) + '</b> · 跳过 <b>' + esc(sum.skipped || 0)
+        + '</b> · 失败 <b>' + esc(sum.failed || 0) + '</b> · 累计新增积分 <b>+' + esc(sum.total_credit || 0) + '</b></div>'
+        + '<div class="table-wrap"><table class="data-cards"><thead><tr>'
+        + '<th style="text-align:left">账号</th><th style="text-align:center">结果</th><th style="text-align:right">积分</th><th style="text-align:left">说明</th>'
+        + '</tr></thead><tbody>'
+        + rows.map(row => {
+            const name = row.nickname || String(row.uid || '').slice(0, 8);
+            const st = String(row.status || '');
+            const b = st === 'claimed' ? '<span class="badge ok">已领取</span>'
+              : (st === 'nothing' ? '<span class="badge off">无需领取</span>'
+              : (st === 'skipped' ? '<span class="badge off">跳过</span>' : '<span class="badge bad">失败</span>'));
+            return '<tr><td style="text-align:left">' + esc(name) + '</td>'
+              + '<td style="text-align:center">' + b + '</td>'
+              + '<td style="text-align:right">+' + esc(row.credit || 0) + '</td>'
+              + '<td style="text-align:left">' + esc(row.msg || st) + '</td></tr>';
+          }).join('')
+        + '</tbody></table></div>';
+    }
+    if(Array.isArray(r.accounts)) window.ACCOUNTS = r.accounts;
+    renderAccounts();
+    toast('补偿操作完成：+' + (sum.total_credit || 0) + ' 积分', (sum.claimed || 0) > 0 ? 'ok' : 'info');
+  }catch(e){
+    toast('补偿领取失败: ' + e.message, 'bad');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = ot || '立即领取补偿'; }
+  }
+}
+
+let REGION_MODAL_UID = '';
+function closeRegionModal(){
+  const m = document.getElementById('regionModal');
+  if(m) m.classList.remove('show');
+}
+async function openRegionModal(uid){
+  REGION_MODAL_UID = String(uid || '');
+  const m = document.getElementById('regionModal');
+  const title = document.getElementById('regionModalTitle');
+  const statusEl = document.getElementById('regionModalStatus');
+  const resEl = document.getElementById('regionModalResult');
+  const sel = document.getElementById('regionModalSelect');
+  const acc = (window.ACCOUNTS || []).find(a => a.uid === REGION_MODAL_UID);
+  if(title) title.textContent = '国际版地区与 Trial · ' + (acc ? (acc.nickname || REGION_MODAL_UID.slice(0, 8)) : REGION_MODAL_UID.slice(0, 8));
+  if(statusEl) statusEl.textContent = '正在查询账号地区与海外注册状态…';
+  if(resEl) resEl.innerHTML = '';
+  if(m) m.classList.add('show');
+  try{
+    const r = await getJSON('/accounts/region/info?uid=' + encodeURIComponent(REGION_MODAL_UID));
+    const regions = Array.isArray(r.regions) && r.regions.length
+      ? r.regions
+      : [['HK','中国香港'],['MO','中国澳门'],['SG','新加坡'],['TH','泰国'],['PH','菲律宾'],['MY','马来西亚'],['ID','印度尼西亚']];
+    if(sel){
+      sel.innerHTML = regions.map(pair => {
+        const code = Array.isArray(pair) ? pair[0] : (pair.IOS2 || pair.code || pair);
+        const label = Array.isArray(pair) ? pair[1] : (pair.Name || pair.EnName || code);
+        return '<option value="' + esc(code) + '">' + esc(code + ' · ' + label) + '</option>';
+      }).join('');
+      const pre = (r.region || (r.detected && r.detected.ios2) || 'HK').toUpperCase();
+      if(Array.from(sel.options).some(o => o.value === pre)) sel.value = pre;
+    }
+    const det = r.detected || {};
+    const reg = r.registration || {};
+    if(statusEl){
+      statusEl.innerHTML =
+        '<div><b>当前记录地区：</b>' + esc(r.region || '未设置') + '</div>'
+        + '<div><b>上游检测地区：</b>' + esc(det.ok ? ((det.ios2 || '-') + (det.en_name ? ' (' + det.en_name + ')' : '')) : ('检测失败: ' + (det.msg || '-'))) + '</div>'
+        + '<div><b>海外注册状态：</b>'
+        + (reg.registered
+            ? '<span class="badge ok">已注册</span> '
+            : (reg.needs_region ? '<span class="badge warn">需补充地区 (region required)</span> ' : '<span class="badge bad">未确认</span> '))
+        + '<span style="color:var(--dim)">' + esc(reg.msg || '') + '</span></div>';
+    }
+  }catch(e){
+    if(statusEl) statusEl.innerHTML = '<span style="color:var(--bad)">查询失败: ' + esc(e.message) + '</span>';
+  }
+}
+async function submitRegionFromModal(btn){
+  if(!REGION_MODAL_UID) return;
+  const sel = document.getElementById('regionModalSelect');
+  const claimEl = document.getElementById('regionModalClaimTrial');
+  const resEl = document.getElementById('regionModalResult');
+  const region = sel ? sel.value : 'HK';
+  const claimTrial = !!(claimEl && claimEl.checked);
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/accounts/region/submit', {uid: REGION_MODAL_UID, region: region, claim_trial: claimTrial});
+    if(Array.isArray(r.accounts)) window.ACCOUNTS = r.accounts;
+    renderAccounts();
+    const parts = ['地区提交：' + (r.ok ? '成功' : '失败') + (r.msg ? ' (' + r.msg + ')' : '')];
+    if(r.trial){
+      parts.push('Trial：' + (r.trial.ok ? '成功' : '失败') + (r.trial.msg ? ' (' + r.trial.msg + ')' : ''));
+    }
+    if(resEl) resEl.innerHTML = '<span style="color:' + (r.ok ? 'var(--accent2)' : 'var(--bad)') + '">' + esc(parts.join(' ｜ ')) + '</span>';
+    toast(r.ok ? '国际版地区已提交' : ('提交失败: ' + (r.msg || '')), r.ok ? 'ok' : 'bad');
+  }catch(e){
+    if(resEl) resEl.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    toast('提交地区失败: ' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+async function claimTrialOnlyFromModal(btn){
+  if(!REGION_MODAL_UID) return;
+  const resEl = document.getElementById('regionModalResult');
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/accounts/trial/claim', {uid: REGION_MODAL_UID});
+    if(Array.isArray(r.accounts)) window.ACCOUNTS = r.accounts;
+    renderAccounts();
+    const ok = !!r.ok;
+    if(resEl) resEl.innerHTML = '<span style="color:' + (ok ? 'var(--accent2)' : 'var(--bad)') + '">' + esc(r.msg || (ok ? 'Trial 已处理' : '领取失败')) + '</span>';
+    toast(r.msg || (ok ? 'Trial 已激活' : '领取失败'), ok ? 'ok' : 'bad');
+  }catch(e){
+    if(resEl) resEl.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    toast('Trial 领取失败: ' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
   }
 }
 
@@ -15592,7 +16186,7 @@ function generatePageList(current, total){
 
 // Tab ids in nav order. One list so the restore path and the nav cannot
 // drift apart.
-const MAIN_TABS = ['overview', 'gateway', 'accounts', 'tasks', 'media', 'analytics', 'agents', 'settings', 'logs'];
+const MAIN_TABS = ['overview', 'gateway', 'accounts', 'tasks', 'media', 'analytics', 'agents', 'settings', 'logs', 'tap'];
 const MAIN_TAB_STORE = 'wb-proxy-main-tab';
 let currentMainTab = 'gateway';
 let analyticsRange = 'today';
@@ -16279,7 +16873,7 @@ function navPageLabel(row){
   if(window.__NEXT_UI__){
     const nextLabels = {
       gateway: '网关', accounts: '账号', tasks: '自动化', analytics: '用量',
-      agents: '智能体', settings: '设置', logs: '日志'
+      agents: '智能体', settings: '设置', logs: '日志', tap: '轨迹'
     };
     if(nextLabels[row.key]) return nextLabels[row.key];
   }
@@ -16767,7 +17361,7 @@ function toggleConsoleLayout(evt){
 const CONSOLE_COLLAPSE_KEY = 'wb-console-nav-collapsed';
 const CONSOLE_PAGE_LABELS = {
   gateway: '运行概览', accounts: '账号管理', tasks: '任务与福利',
-  media: '媒体', analytics: '数据看板', logs: '运行日志', settings: '网关设置', agents: '智能体接入'
+  media: '媒体', analytics: '数据看板', logs: '运行日志', settings: '网关设置', agents: '智能体接入', tap: '轨迹抓包'
 };
 function consoleNavIsMobile(){
   return !!(window.matchMedia && window.matchMedia('(max-width:760px)').matches);
@@ -17309,6 +17903,67 @@ async function loadSettings(showToast, opts){
       if(realmFallbackState){
         realmFallbackState.textContent = realmFallback ? '(已启用)' : '(未启用)';
         realmFallbackState.style.color = realmFallback ? 'var(--accent2)' : 'var(--dim)';
+      }
+      const crossRealm = data.cross_realm_mode || 'off';
+      const crossRealmSel = document.getElementById('setCrossRealmMode');
+      if(crossRealmSel) crossRealmSel.value = ['off', 'merge', 'cn_first'].includes(crossRealm) ? crossRealm : 'off';
+      const crossRealmState = document.getElementById('setCrossRealmModeState');
+      if(crossRealmState){
+        crossRealmState.textContent = '(' + crossRealm + ')';
+        crossRealmState.style.color = crossRealm === 'off' ? 'var(--dim)' : 'var(--accent2)';
+      }
+      const compAuto = data.compensation_auto_claim !== false;
+      const compAutoInput = document.getElementById('setCompensationAutoClaim');
+      if(compAutoInput) compAutoInput.checked = compAuto;
+      const compAutoState = document.getElementById('setCompensationAutoClaimState');
+      if(compAutoState){
+        compAutoState.textContent = compAuto ? '(已启用)' : '(已关闭)';
+        compAutoState.style.color = compAuto ? 'var(--accent2)' : 'var(--dim)';
+      }
+      const costLedgerOn = data.cost_ledger_enabled !== false;
+      const costLedgerInput = document.getElementById('setCostLedgerEnabled');
+      if(costLedgerInput) costLedgerInput.checked = costLedgerOn;
+      const idlePerHrEl = document.getElementById('setIdleWeightPerHour');
+      if(idlePerHrEl && data.idle_weight_per_hour !== undefined) idlePerHrEl.value = String(Number(data.idle_weight_per_hour));
+      const idleMaxEl = document.getElementById('setIdleWeightMax');
+      if(idleMaxEl && data.idle_weight_max !== undefined) idleMaxEl.value = String(Number(data.idle_weight_max));
+      const fairnessState = document.getElementById('setFairnessState');
+      if(fairnessState){
+        fairnessState.textContent = (costLedgerOn ? '成本账本开' : '成本账本关') + ' · 空闲 +' + Number(data.idle_weight_per_hour != null ? data.idle_weight_per_hour : 0.5) + '/h';
+        fairnessState.style.color = (costLedgerOn || Number(data.idle_weight_per_hour || 0) > 0) ? 'var(--accent2)' : 'var(--dim)';
+      }
+      const extraFeatures = Array.isArray(data.sanitize_extra_features) ? data.sanitize_extra_features : [];
+      const extraFeaturesEl = document.getElementById('setSanitizeExtraFeatures');
+      if(extraFeaturesEl) extraFeaturesEl.value = extraFeatures.join('\n');
+      const extraRewrites = Array.isArray(data.sanitize_extra_rewrites) ? data.sanitize_extra_rewrites : [];
+      const extraRewritesEl = document.getElementById('setSanitizeExtraRewrites');
+      if(extraRewritesEl) extraRewritesEl.value = extraRewrites.length ? JSON.stringify(extraRewrites, null, 2) : '';
+      const sanitizeExtraState = document.getElementById('setSanitizeExtraState');
+      if(sanitizeExtraState){
+        const totalRules = extraFeatures.length + extraRewrites.length;
+        sanitizeExtraState.textContent = totalRules ? ('(' + extraFeatures.length + ' 特征 / ' + extraRewrites.length + ' 替换)') : '(未配置额外规则)';
+        sanitizeExtraState.style.color = totalRules ? 'var(--accent2)' : 'var(--dim)';
+      }
+      const rotMbEl = document.getElementById('setUsageRotateMaxMB');
+      if(rotMbEl && data.usage_rotate_max_mb !== undefined) rotMbEl.value = String(Number(data.usage_rotate_max_mb));
+      const rotDaysEl = document.getElementById('setUsageRotateMaxDays');
+      if(rotDaysEl && data.usage_rotate_max_days !== undefined) rotDaysEl.value = String(Number(data.usage_rotate_max_days));
+      const archKeepEl = document.getElementById('setUsageArchiveKeepDays');
+      if(archKeepEl && data.usage_archive_keep_days !== undefined) archKeepEl.value = String(Number(data.usage_archive_keep_days));
+      renderUsageGovernanceStatus(data.usage_governance);
+      const tapCfg = (data.tap && typeof data.tap === 'object') ? data.tap : {};
+      const tapEnEl = document.getElementById('setTapEnabled');
+      if(tapEnEl) tapEnEl.checked = tapCfg.enabled === true;
+      const tapMbEl = document.getElementById('setTapMaxBody');
+      if(tapMbEl) tapMbEl.value = String(Number(tapCfg.max_body || 524288));
+      const tapRetEl = document.getElementById('setTapRetentionDays');
+      if(tapRetEl) tapRetEl.value = String(Number(tapCfg.retention_days || 7));
+      const tapMsEl = document.getElementById('setTapMaxSessions');
+      if(tapMsEl) tapMsEl.value = String(Number(tapCfg.max_sessions || 300));
+      const tapQuickState = document.getElementById('setTapQuickState');
+      if(tapQuickState){
+        tapQuickState.textContent = tapCfg.enabled === true ? '(已开启)' : '(默认关闭)';
+        tapQuickState.style.color = tapCfg.enabled === true ? 'var(--accent2)' : 'var(--dim)';
       }
       const windowProbe = data.window_probe !== false;
       const windowProbeInput = document.getElementById('setWindowProbe');
@@ -18569,6 +19224,216 @@ async function saveRealmFallback(btn){
   try {
     await postJSON('/settings/save', {realm_fallback_enabled: value});
     toast(value ? '已启用：国际版限流时回退到国内版' : '已关闭跨出口回退', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveCrossRealmMode(btn){
+  const sel = document.getElementById('setCrossRealmMode');
+  const mode = sel ? sel.value : 'off';
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {cross_realm_mode: mode});
+    toast('已保存裸模型名跨域均衡模式: ' + mode, 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveCompensationAutoClaim(btn){
+  const el = document.getElementById('setCompensationAutoClaim');
+  const value = !!(el && el.checked);
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {compensation_auto_claim: value});
+    toast(value ? '已启用：算力故障补偿自动领取' : '已关闭算力故障补偿自动领取', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveFairnessSettings(btn){
+  const enEl = document.getElementById('setCostLedgerEnabled');
+  const hrEl = document.getElementById('setIdleWeightPerHour');
+  const maxEl = document.getElementById('setIdleWeightMax');
+  const perHour = hrEl ? Number(hrEl.value) : 0.5;
+  const maxBonus = maxEl ? Number(maxEl.value) : 5.0;
+  if(!isFinite(perHour) || perHour < 0 || perHour > 100){ toast('空闲加权/小时需在 0–100 之间', 'bad'); return; }
+  if(!isFinite(maxBonus) || maxBonus < 0 || maxBonus > 1000){ toast('空闲加权上限需在 0–1000 之间', 'bad'); return; }
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {
+      cost_ledger_enabled: !!(enEl && enEl.checked),
+      idle_weight_per_hour: perHour,
+      idle_weight_max: maxBonus
+    });
+    toast('已保存成本账本与空闲加权设置', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+function parseExtraRewritesText(raw){
+  const text = String(raw || '').trim();
+  if(!text) return [];
+  if(text.startsWith('[')){
+    const parsed = JSON.parse(text);
+    if(!Array.isArray(parsed)) throw new Error('sanitize_extra_rewrites 必须是 JSON 数组');
+    return parsed;
+  }
+  const out = [];
+  for(const line of text.split(/\r?\n/)){
+    const trimmed = line.trim();
+    if(!trimmed) continue;
+    const sep = trimmed.includes('=>') ? '=>' : (trimmed.includes('->') ? '->' : '');
+    if(!sep) throw new Error('每行替换规则需使用 "旧词 => 新词" 或 JSON 数组格式');
+    const idx = trimmed.indexOf(sep);
+    const oldStr = trimmed.slice(0, idx).trim();
+    const newStr = trimmed.slice(idx + sep.length).trim();
+    if(!oldStr) throw new Error('替换规则的原字符串不能为空');
+    out.push([oldStr, newStr]);
+  }
+  return out;
+}
+
+async function saveSanitizeExtra(btn){
+  const featEl = document.getElementById('setSanitizeExtraFeatures');
+  const rewEl = document.getElementById('setSanitizeExtraRewrites');
+  const features = String((featEl && featEl.value) || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  let rewrites = [];
+  try {
+    rewrites = parseExtraRewritesText(rewEl ? rewEl.value : '');
+  } catch(e) {
+    toast('替换规则格式错误: ' + e.message, 'bad');
+    return;
+  }
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {
+      sanitize_extra_features: features,
+      sanitize_extra_rewrites: rewrites
+    });
+    toast('热配置指纹清洗规则已保存并即时生效', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+function fmtBytesHuman(n){
+  const v = Number(n || 0);
+  if(v < 1024) return v + ' B';
+  if(v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+  if(v < 1073741824) return (v / 1048576).toFixed(2) + ' MB';
+  return (v / 1073741824).toFixed(2) + ' GB';
+}
+
+function renderUsageGovernanceStatus(gov){
+  const el = document.getElementById('setUsageGovStatus');
+  const state = document.getElementById('setUsageGovState');
+  if(!gov || typeof gov !== 'object'){
+    if(el) el.textContent = '暂无治理状态数据';
+    return;
+  }
+  const activeBytes = Number(gov.active_bytes || 0);
+  const archCount = Number(gov.archive_count || 0);
+  const archBytes = Number(gov.archive_bytes || 0);
+  const lastRot = gov.last_rotation_at ? new Date(gov.last_rotation_at * 1000).toLocaleString() : '本次运行尚未轮转';
+  if(state){
+    state.textContent = '(活跃 ' + fmtBytesHuman(activeBytes) + ' · ' + archCount + ' 归档)';
+    state.style.color = gov.should_rotate ? 'var(--warn)' : 'var(--dim)';
+  }
+  if(el){
+    el.innerHTML = '活跃日志：<b class="mono">' + esc(fmtBytesHuman(activeBytes)) + '</b>'
+      + (gov.active_exists ? '' : '（尚无文件）')
+      + ' · 已归档分段：<b>' + esc(archCount) + '</b> 个（共 <span class="mono">' + esc(fmtBytesHuman(archBytes)) + '</span>）'
+      + ' · 上次轮转：' + esc(lastRot)
+      + (gov.should_rotate ? ' · <span class="badge warn mini">已达轮转阈值</span>' : '');
+  }
+}
+
+async function refreshUsageGovernance(showToast){
+  try {
+    const gov = await getJSON('/usage/governance');
+    renderUsageGovernanceStatus(gov);
+    if(showToast) toast('已刷新用量日志治理状态', 'ok');
+  } catch(e) {
+    if(showToast) toast('刷新失败: ' + e.message, 'bad');
+  }
+}
+
+async function saveUsageGovSettings(btn){
+  const mbEl = document.getElementById('setUsageRotateMaxMB');
+  const daysEl = document.getElementById('setUsageRotateMaxDays');
+  const keepEl = document.getElementById('setUsageArchiveKeepDays');
+  const maxMb = Math.floor(Number(mbEl ? mbEl.value : 32));
+  const maxDays = Math.floor(Number(daysEl ? daysEl.value : 7));
+  const keepDays = Math.floor(Number(keepEl ? keepEl.value : 30));
+  if(!isFinite(maxMb) || maxMb < 0 || maxMb > 2048){ toast('轮转阈值需在 0–2048 MB 之间', 'bad'); return; }
+  if(!isFinite(maxDays) || maxDays < 0 || maxDays > 3650){ toast('轮转天数需在 0–3650 之间', 'bad'); return; }
+  if(!isFinite(keepDays) || keepDays < 0 || keepDays > 3650){ toast('归档保留天数需在 0–3650 之间', 'bad'); return; }
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {
+      usage_rotate_max_mb: maxMb,
+      usage_rotate_max_days: maxDays,
+      usage_archive_keep_days: keepDays
+    });
+    toast('用量日志轮转策略已保存', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function triggerUsageRotateNow(btn){
+  if(btn) btn.disabled = true;
+  const ot = btn ? btn.textContent : '';
+  if(btn) btn.textContent = '轮转中…';
+  try {
+    const r = await postJSON('/usage/rotate', {force: true});
+    if(r && r.governance) renderUsageGovernanceStatus(r.governance);
+    const rot = (r && r.rotation) || {};
+    if(rot.rotated){
+      toast('轮转归档成功: ' + (rot.archive_name || 'archive') + '（清理旧归档 ' + (rot.cleaned || 0) + ' 个）', 'ok');
+    } else {
+      toast('未执行轮转: ' + (rot.reason || '当前无数据'), 'info');
+    }
+  } catch(e) {
+    toast('手动轮转失败: ' + e.message, 'bad');
+  } finally {
+    if(btn){ btn.disabled = false; btn.textContent = ot || '立即轮转归档'; }
+  }
+}
+
+async function saveTapQuickSettings(btn){
+  const en = !!(document.getElementById('setTapEnabled') || {}).checked;
+  const maxBody = Math.floor(Number((document.getElementById('setTapMaxBody') || {}).value || 524288));
+  const retDays = Math.floor(Number((document.getElementById('setTapRetentionDays') || {}).value || 7));
+  const maxSess = Math.floor(Number((document.getElementById('setTapMaxSessions') || {}).value || 300));
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {
+      tap: {enabled: en, max_body: maxBody, retention_days: retDays, max_sessions: maxSess}
+    });
+    toast(en ? 'Trace Tap 已启用' : 'Trace Tap 已关闭', 'ok');
     loadSettings();
   } catch(e) {
     toast('保存失败: ' + e.message, 'bad');
@@ -20652,6 +21517,8 @@ function switchMainTab(tab){
   const pageSettings = document.getElementById('pageSettings');
   const pageAgents = document.getElementById('pageAgents');
   const pageMedia = document.getElementById('pageMedia');
+  const btnTap = document.getElementById('btnNavTap');
+  const pageTap = document.getElementById('pageTap');
   const tabs = [
     ['overview', btnOverview, pageOverview],
     ['gateway', btnGateway, pageGateway],
@@ -20661,7 +21528,8 @@ function switchMainTab(tab){
     ['logs', btnLogs, pageLogs],
     ['settings', btnSettings, pageSettings],
     ['agents', btnAgents, pageAgents],
-    ['media', btnMedia, pageMedia]
+    ['media', btnMedia, pageMedia],
+    ['tap', btnTap, pageTap]
   ];
   tabs.forEach(([name, btn, page]) => {
     if(!page) return;
@@ -20685,6 +21553,7 @@ function switchMainTab(tab){
   if(tab === 'settings'){ loadSettings(); loadProxySlots(); }
   if(tab === 'agents'){ loadAgents(); }
   if(tab === 'media'){ loadMediaPage(); }
+  if(tab === 'tap'){ loadTapPage(); }
   if(tab === 'logs'){
     startLogPolling();
     fetchNewLogs(true);
@@ -22524,6 +23393,486 @@ function renderKeyTable(data){
   }).join('');
   applyTableSort('analyticsKeyTable');
 }
+
+/* ---- Trace Tap (L2-4 轨迹抓包回放) ---- */
+const TAP_STATE = {
+  page: 1,
+  size: 20,
+  total: 0,
+  selectedSessionId: null,
+  sessionData: null,
+  selectedTurnId: null,
+  turnData: null,
+  viewMode: 'client',
+  diffData: null,
+};
+
+function fmtTapTime(ts){
+  if(!ts) return '—';
+  try { return new Date(Number(ts) * 1000).toLocaleString(); } catch(e){ return String(ts); }
+}
+
+function prettyTapValue(val){
+  if(val === null || val === undefined) return '';
+  if(typeof val === 'string') return val;
+  try { return JSON.stringify(val, null, 2); } catch(e){ return String(val); }
+}
+
+async function loadTapPage(){
+  await Promise.all([loadTapConfig(), loadTapSessions()]);
+}
+
+async function loadTapConfig(){
+  try {
+    const r = await getJSON('/tap/config');
+    const cfg = (r && r.config) || {};
+    const st = (r && r.stats) || {};
+    const en = document.getElementById('tapCfgEnabled');
+    if(en) en.checked = cfg.enabled === true;
+    const mb = document.getElementById('tapCfgMaxBody');
+    if(mb) mb.value = String(cfg.max_body || 524288);
+    const rd = document.getElementById('tapCfgRetentionDays');
+    if(rd) rd.value = String(cfg.retention_days || 7);
+    const ms = document.getElementById('tapCfgMaxSessions');
+    if(ms) ms.value = String(cfg.max_sessions || 300);
+    const badge = document.getElementById('tapStatsBadge');
+    if(badge){
+      badge.innerHTML = '状态：<b>' + (cfg.enabled ? '<span style="color:var(--accent2)">已启用</span>' : '未开启') + '</b>'
+        + ' · 会话 <b>' + esc(st.sessions || 0) + '</b> · 轮次 <b>' + esc(st.turns || 0) + '</b>'
+        + ' · Token 入 ' + esc(fmtCompact(st.prompt_tokens || 0)) + ' / 出 ' + esc(fmtCompact(st.completion_tokens || 0));
+    }
+  } catch(e) {
+    const badge = document.getElementById('tapStatsBadge');
+    if(badge) badge.textContent = '配置加载失败: ' + e.message;
+  }
+}
+
+async function saveTapTabConfig(btn){
+  const en = !!(document.getElementById('tapCfgEnabled') || {}).checked;
+  const maxBody = Math.floor(Number((document.getElementById('tapCfgMaxBody') || {}).value || 524288));
+  const retDays = Math.floor(Number((document.getElementById('tapCfgRetentionDays') || {}).value || 7));
+  const maxSess = Math.floor(Number((document.getElementById('tapCfgMaxSessions') || {}).value || 300));
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/tap/config', {
+      enabled: en,
+      max_body: maxBody,
+      retention_days: retDays,
+      max_sessions: maxSess,
+    });
+    toast(en ? 'Trace Tap 已启用' : 'Trace Tap 已关闭', 'ok');
+    await loadTapConfig();
+  } catch(e) {
+    toast('保存 Trace Tap 配置失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function pruneTapData(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const r = await postJSON('/tap/prune', {});
+    toast('清理完成：删除 ' + (r.turns || 0) + ' 轮，' + (r.sessions || 0) + ' 个会话', 'ok');
+    await loadTapPage();
+  } catch(e) {
+    toast('清理失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function clearTapData(btn){
+  if(!confirm('确定清空全部 Trace Tap 轨迹数据？此操作不可撤销。')) return;
+  if(btn) btn.disabled = true;
+  try {
+    const r = await postJSON('/tap/clear', {});
+    TAP_STATE.selectedSessionId = null;
+    TAP_STATE.sessionData = null;
+    TAP_STATE.selectedTurnId = null;
+    TAP_STATE.turnData = null;
+    TAP_STATE.diffData = null;
+    const pane = document.getElementById('tapDetailPane');
+    if(pane) pane.innerHTML = '<div class="empty">轨迹已清空。</div>';
+    toast('已清空 ' + (r.turns || 0) + ' 条轨迹记录', 'ok');
+    await loadTapPage();
+  } catch(e) {
+    toast('清空失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function loadTapSessions(){
+  const box = document.getElementById('tapSessionList');
+  if(!box) return;
+  const q = String((document.getElementById('tapFilterQ') || {}).value || '').trim();
+  const client = String((document.getElementById('tapFilterClient') || {}).value || 'all');
+  const days = String((document.getElementById('tapFilterDays') || {}).value || '');
+  const includeAux = !!(document.getElementById('tapFilterIncludeAux') || {}).checked;
+  const params = new URLSearchParams();
+  params.set('page', String(TAP_STATE.page));
+  params.set('size', String(TAP_STATE.size));
+  if(days) params.set('days', days);
+  if(client && client !== 'all') params.set('client', client);
+  if(q) params.set('q', q);
+  if(includeAux) params.set('include_aux', '1');
+  try {
+    const r = await getJSON('/tap/sessions?' + params.toString());
+    const items = Array.isArray(r.items) ? r.items : [];
+    TAP_STATE.total = Number(r.total || 0);
+    const totalPages = Math.max(1, Math.ceil(TAP_STATE.total / TAP_STATE.size));
+    if(TAP_STATE.page > totalPages) TAP_STATE.page = totalPages;
+    const cntEl = document.getElementById('tapSessionsCount');
+    if(cntEl) cntEl.textContent = '（共 ' + TAP_STATE.total + ' 个）';
+    const pgEl = document.getElementById('tapPageLabel');
+    if(pgEl) pgEl.textContent = TAP_STATE.page + ' / ' + totalPages;
+    const prevBtn = document.getElementById('btnTapPrev');
+    const nextBtn = document.getElementById('btnTapNext');
+    if(prevBtn) prevBtn.disabled = TAP_STATE.page <= 1;
+    if(nextBtn) nextBtn.disabled = TAP_STATE.page >= totalPages;
+
+    if(!items.length){
+      box.innerHTML = '<div class="empty">暂无匹配的会话轨迹（开启 Trace Tap 后新请求会自动记录）</div>';
+      return;
+    }
+    box.innerHTML = items.map(s => {
+      const sid = Number(s.id);
+      const active = Number(TAP_STATE.selectedSessionId) === sid;
+      const preview = String(s.first_user || '').trim().slice(0, 120) || '（无首条文本）';
+      return '<div class="tap-session-item' + (active ? ' active' : '') + '" onclick="selectTapSession(' + sid + ')">'
+        + '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">'
+        +   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
+        +     '<b>#' + esc(sid) + '</b>'
+        +     '<span class="badge mini s">' + esc(s.client || 'unknown') + '</span>'
+        +     '<span class="badge mini">' + esc(s.protocol || 'chat') + '</span>'
+        +     (s.aux_kind && s.aux_kind !== 'main' ? '<span class="badge mini warn">' + esc(s.aux_kind) + '</span>' : '')
+        +     '<span class="mono" style="font-size:11px">' + esc(s.model || '-') + '</span>'
+        +   '</div>'
+        +   '<div style="display:inline-flex;gap:4px" onclick="event.stopPropagation()">'
+        +     '<button class="sec mini" onclick="exportTapSession(' + sid + ', this)" title="导出单文件离线 HTML">导出 HTML</button>'
+        +     '<button class="danger mini" onclick="deleteTapSession(' + sid + ', this)">删除</button>'
+        +   '</div>'
+        + '</div>'
+        + '<div style="font-size:12px;color:var(--fg);margin-top:5px;word-break:break-word">' + esc(preview) + '</div>'
+        + '<div style="font-size:11px;color:var(--dim);margin-top:4px">'
+        +   esc(s.turns || 0) + ' 轮 · 入 ' + esc(fmtCompact(s.prompt_tokens || 0))
+        +   ' / 出 ' + esc(fmtCompact(s.completion_tokens || 0))
+        +   ' · 更新于 ' + esc(fmtTapTime(s.updated_at))
+        + '</div></div>';
+    }).join('');
+  } catch(e) {
+    box.innerHTML = '<div class="empty" style="color:var(--bad)">会话加载失败: ' + esc(e.message) + '</div>';
+  }
+}
+
+function changeTapPage(delta){
+  const next = TAP_STATE.page + delta;
+  const totalPages = Math.max(1, Math.ceil(TAP_STATE.total / TAP_STATE.size));
+  if(next < 1 || next > totalPages) return;
+  TAP_STATE.page = next;
+  loadTapSessions();
+}
+
+async function deleteTapSession(sid, btn){
+  if(!confirm('确定删除会话 #' + sid + ' 及其全部轮次？')) return;
+  if(btn) btn.disabled = true;
+  try {
+    await deleteJSON('/tap/sessions/' + encodeURIComponent(String(sid)));
+    if(Number(TAP_STATE.selectedSessionId) === Number(sid)){
+      TAP_STATE.selectedSessionId = null;
+      TAP_STATE.sessionData = null;
+      TAP_STATE.selectedTurnId = null;
+      TAP_STATE.turnData = null;
+      TAP_STATE.diffData = null;
+      const pane = document.getElementById('tapDetailPane');
+      if(pane) pane.innerHTML = '<div class="empty">会话已删除。</div>';
+    }
+    toast('已删除会话 #' + sid, 'ok');
+    await loadTapPage();
+  } catch(e) {
+    toast('删除失败: ' + e.message, 'bad');
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function exportTapSession(sid, btn){
+  if(btn) btn.disabled = true;
+  try {
+    const r = await fetch('/tap/sessions/' + encodeURIComponent(String(sid)) + '/export', {
+      cache: 'no-store',
+      headers: authHeaders()
+    });
+    if(r.status === 401 || r.status === 403){ panelSessionLost(); throw new Error('unauthorized'); }
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'workbuddy-trace-' + sid + '.html';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出会话 #' + sid + ' HTML', 'ok');
+  } catch(e) {
+    toast('导出失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function selectTapSession(sid){
+  TAP_STATE.selectedSessionId = Number(sid);
+  TAP_STATE.diffData = null;
+  loadTapSessions();
+  const pane = document.getElementById('tapDetailPane');
+  if(pane) pane.innerHTML = '<div class="empty">正在读取会话 #' + esc(sid) + '…</div>';
+  try {
+    const sess = await getJSON('/tap/sessions/' + encodeURIComponent(String(sid)));
+    TAP_STATE.sessionData = sess;
+    const turns = Array.isArray(sess.items) ? sess.items : [];
+    renderTapSessionPane();
+    if(turns.length){
+      await selectTapTurn(turns[turns.length - 1].id);
+    }
+  } catch(e) {
+    if(pane) pane.innerHTML = '<div class="empty" style="color:var(--bad)">会话读取失败: ' + esc(e.message) + '</div>';
+  }
+}
+
+function renderTapSessionPane(){
+  const pane = document.getElementById('tapDetailPane');
+  const sess = TAP_STATE.sessionData;
+  if(!pane || !sess) return;
+  const turns = Array.isArray(sess.items) ? sess.items : [];
+  const prevBeforeEl = document.getElementById('tapDiffBefore');
+  const prevAfterEl = document.getElementById('tapDiffAfter');
+  const prevBeforeVal = prevBeforeEl ? prevBeforeEl.value : '';
+  const prevAfterVal = prevAfterEl ? prevAfterEl.value : '';
+  const turnOptions = turns.map(t =>
+    '<option value="' + esc(t.id) + '">#' + esc(t.seq) + ' · ' + esc(t.model || '-') + ' (HTTP ' + esc(t.status) + ')</option>'
+  ).join('');
+  const beforeDefault = turns.length >= 2 ? turns[turns.length - 2].id : (turns[0] ? turns[0].id : '');
+  const afterDefault = turns.length ? turns[turns.length - 1].id : '';
+
+  pane.innerHTML =
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">'
+    +   '<div><b style="font-size:14px">会话 #' + esc(sess.id) + '</b> '
+    +     '<span class="badge mini s">' + esc(sess.client || 'unknown') + '</span> '
+    +     '<span class="badge mini">' + esc(sess.protocol || 'chat') + '</span> '
+    +     '<span class="mono" style="font-size:11px;color:var(--dim)">fp:' + esc(sess.fingerprint || '-') + '</span>'
+    +   '</div>'
+    +   '<div style="display:flex;gap:6px">'
+    +     '<button class="sec mini" onclick="exportTapSession(' + Number(sess.id) + ', this)">导出 HTML</button>'
+    +     '<button class="danger mini" onclick="deleteTapSession(' + Number(sess.id) + ', this)">删除会话</button>'
+    +   '</div>'
+    + '</div>'
+    + '<div class="table-wrap" style="max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-bottom:12px">'
+    +   '<table style="min-width:560px"><thead><tr>'
+    +     '<th style="text-align:left">轮次</th>'
+    +     '<th style="text-align:left">模型 / 映射</th>'
+    +     '<th style="text-align:center">状态</th>'
+    +     '<th style="text-align:right">耗时 / 首字</th>'
+    +     '<th style="text-align:right">Token</th>'
+    +     '<th style="text-align:center">区</th>'
+    +   '</tr></thead><tbody>'
+    +   (turns.length ? turns.map(t => {
+          const tid = Number(t.id);
+          const active = Number(TAP_STATE.selectedTurnId) === tid;
+          const stCls = Number(t.status) >= 400 ? 'bad' : 'ok';
+          const mapped = (t.mapped_model && t.mapped_model !== t.model) ? (' → ' + t.mapped_model) : '';
+          return '<tr class="tap-turn-row' + (active ? ' active' : '') + '" onclick="selectTapTurn(' + tid + ')">'
+            + '<td style="text-align:left">#' + esc(t.seq) + (t.truncated ? ' <span class="badge mini warn">截断</span>' : '') + '</td>'
+            + '<td style="text-align:left" class="mono">' + esc((t.model || '-') + mapped) + '</td>'
+            + '<td style="text-align:center"><span class="badge mini ' + stCls + '">' + esc(t.status) + '</span></td>'
+            + '<td style="text-align:right">' + esc(t.latency_ms != null ? t.latency_ms + 'ms' : '—')
+            +   (t.first_token_ms != null ? (' / ' + esc(t.first_token_ms) + 'ms') : '') + '</td>'
+            + '<td style="text-align:right">' + esc((t.prompt_tokens || 0) + ' / ' + (t.completion_tokens || 0)) + '</td>'
+            + '<td style="text-align:center">' + esc(t.realm || '-') + '</td>'
+            + '</tr>';
+        }).join('') : '<tr><td colspan="6" class="empty">暂无轮次记录</td></tr>')
+    +   '</tbody></table>'
+    + '</div>'
+    + (turns.length >= 2
+        ? '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px">'
+          + '<span style="font-size:12px;color:var(--dim)">轮次 Diff：</span>'
+          + '<select id="tapDiffBefore" class="slot-select">' + turnOptions + '</select>'
+          + '<span style="font-size:12px;color:var(--dim)">→</span>'
+          + '<select id="tapDiffAfter" class="slot-select">' + turnOptions + '</select>'
+          + '<button class="sec mini" onclick="runTapDiff(this)">对比差异</button>'
+          + '</div>'
+        : '')
+    + '<div id="tapDiffBox"></div>'
+    + '<div id="tapTurnDetailBox"><div class="empty">点击上方轮次查看详情</div></div>';
+
+  const bEl = document.getElementById('tapDiffBefore');
+  const aEl = document.getElementById('tapDiffAfter');
+  const turnIds = new Set(turns.map(t => String(t.id)));
+  if(bEl){
+    if(prevBeforeVal && turnIds.has(prevBeforeVal)) bEl.value = prevBeforeVal;
+    else if(beforeDefault) bEl.value = String(beforeDefault);
+  }
+  if(aEl){
+    if(prevAfterVal && turnIds.has(prevAfterVal)) aEl.value = prevAfterVal;
+    else if(afterDefault) aEl.value = String(afterDefault);
+  }
+  renderTapDiffBox();
+  renderTapTurnDetail();
+}
+
+async function selectTapTurn(tid){
+  TAP_STATE.selectedTurnId = Number(tid);
+  document.querySelectorAll('.tap-turn-row').forEach(r => r.classList.remove('active'));
+  const box = document.getElementById('tapTurnDetailBox');
+  if(box) box.innerHTML = '<div class="empty">正在读取轮次 #' + esc(tid) + '…</div>';
+  try {
+    const turn = await getJSON('/tap/turns/' + encodeURIComponent(String(tid)));
+    TAP_STATE.turnData = turn;
+    renderTapSessionPane();
+  } catch(e) {
+    if(box) box.innerHTML = '<div class="empty" style="color:var(--bad)">轮次读取失败: ' + esc(e.message) + '</div>';
+  }
+}
+
+function setTapTurnView(mode){
+  TAP_STATE.viewMode = mode || 'client';
+  renderTapTurnDetail();
+}
+
+function renderTapTurnDetail(){
+  const box = document.getElementById('tapTurnDetailBox');
+  const t = TAP_STATE.turnData;
+  if(!box) return;
+  if(!t){
+    box.innerHTML = '<div class="empty">点击上方轮次查看详情</div>';
+    return;
+  }
+  const req = (t.request && typeof t.request === 'object') ? t.request : {};
+  const mode = TAP_STATE.viewMode || 'client';
+  const tabs = [
+    ['client', 'Client View (客户端视角)'],
+    ['gateway', 'Gateway View (网关改写视角)'],
+    ['recon', 'Reconstructed (重建输出)'],
+    ['meta', 'Headers & Meta (脱敏头/统计)'],
+  ].map(([k, lbl]) =>
+    '<button type="button" class="range-btn' + (mode === k ? ' active' : '') + '" onclick="setTapTurnView(&quot;' + k + '&quot;)">' + esc(lbl) + '</button>'
+  ).join('');
+
+  let bodyHtml = '';
+  if(mode === 'client'){
+    const clientReq = req.body !== undefined ? prettyTapValue(req.body) : (t.request_raw || t.request_text || '');
+    const clientResp = t.client_response != null
+      ? prettyTapValue(t.client_response)
+      : (t.client_response_text || (t.passthrough ? (t.response != null ? prettyTapValue(t.response) : (t.response_text || '')) : ''));
+    bodyHtml =
+      '<div style="font-size:12px;color:var(--dim);margin-bottom:4px">客户端请求路径：<span class="mono">' + esc(t.path || '-') + '</span>'
+      + (t.passthrough ? ' · <span class="badge mini">直通未改写协议</span>' : ' · <span class="badge mini s">协议已转换 (' + esc(t.client_protocol || t.protocol) + ')</span>')
+      + '</div>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Client Request Body</div>'
+      + '<pre class="tap-pre">' + esc(clientReq || '（空）') + '</pre>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:10px">Client Response</div>'
+      + '<pre class="tap-pre">' + esc(clientResp || '（空）') + '</pre>';
+  } else if(mode === 'gateway'){
+    const upReq = req.upstream_body !== undefined ? prettyTapValue(req.upstream_body)
+      : (req.body !== undefined ? prettyTapValue(req.body) : (t.request_raw || t.request_text || ''));
+    const upResp = t.upstream_response != null ? prettyTapValue(t.upstream_response)
+      : (t.response_raw || t.response_text || '');
+    bodyHtml =
+      '<div style="font-size:12px;color:var(--dim);margin-bottom:4px">模型映射：<span class="mono">' + esc(t.model || '-') + ' → ' + esc(t.mapped_model || t.model || '-') + '</span>'
+      + ' · 出口：<span class="mono">' + esc(t.realm || '-') + '</span> · 账号：<span class="mono">' + esc(t.account_uid ? t.account_uid.slice(0, 8) + '…' : '-') + '</span></div>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Gateway Outbound Body' + (req.upstream_body === undefined ? '（与客户端一致）' : '') + '</div>'
+      + '<pre class="tap-pre">' + esc(upReq || '（空）') + '</pre>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:10px">Upstream Raw Response</div>'
+      + '<pre class="tap-pre">' + esc(upResp || '（空）') + '</pre>';
+  } else if(mode === 'recon'){
+    const recon = t.recon || {};
+    const cRecon = t.client_recon || null;
+    bodyHtml =
+      (recon.reasoning ? '<div style="font-size:12px;font-weight:600;margin-top:6px">Reasoning (思考)</div><pre class="tap-pre">' + esc(recon.reasoning) + '</pre>' : '')
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Reconstructed Output (上游重建正文)</div>'
+      + '<pre class="tap-pre">' + esc(recon.content || recon.text || '（无正文）') + '</pre>'
+      + (Array.isArray(recon.tool_calls) && recon.tool_calls.length
+          ? '<div style="font-size:12px;font-weight:600;margin-top:8px">Tool Calls</div><pre class="tap-pre">' + esc(prettyTapValue(recon.tool_calls)) + '</pre>'
+          : '')
+      + (cRecon && !t.passthrough
+          ? '<div style="font-size:12px;font-weight:600;margin-top:8px">Client View Reconstructed (客户端视角重建)</div><pre class="tap-pre">' + esc(prettyTapValue(cRecon)) + '</pre>'
+          : '');
+  } else {
+    bodyHtml =
+      (t.error ? '<div style="color:var(--bad);font-size:12px;margin-bottom:6px">Error: ' + esc(t.error) + '</div>' : '')
+      + '<div style="font-size:12px;color:var(--dim)">Trace ID: <span class="mono">' + esc(t.trace_id || '-') + '</span> · 时间: ' + esc(fmtTapTime(t.ts)) + '</div>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Client Headers (Redacted)</div>'
+      + '<pre class="tap-pre">' + esc(prettyTapValue(req.headers || {})) + '</pre>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Gateway Outbound Headers (Redacted)</div>'
+      + '<pre class="tap-pre">' + esc(prettyTapValue(req.upstream_headers || {})) + '</pre>'
+      + '<div style="font-size:12px;font-weight:600;margin-top:8px">Usage</div>'
+      + '<pre class="tap-pre">' + esc(prettyTapValue(t.usage || {})) + '</pre>';
+  }
+
+  box.innerHTML =
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">'
+    +   '<div style="display:inline-flex;gap:4px;background:var(--panel2);padding:3px;border-radius:8px;border:1px solid var(--line);flex-wrap:wrap">' + tabs + '</div>'
+    +   '<span style="font-size:11px;color:var(--dim)">Turn #' + esc(t.seq) + ' · HTTP ' + esc(t.status) + (t.truncated ? ' · 内容已截断' : '') + '</span>'
+    + '</div>'
+    + bodyHtml;
+}
+
+async function runTapDiff(btn){
+  const bEl = document.getElementById('tapDiffBefore');
+  const aEl = document.getElementById('tapDiffAfter');
+  const beforeId = bEl ? bEl.value : '';
+  const afterId = aEl ? aEl.value : '';
+  if(!beforeId || !afterId){ toast('请选择要对比的两个轮次', 'warn'); return; }
+  if(btn) btn.disabled = true;
+  try {
+    TAP_STATE.diffData = await getJSON('/tap/diff?before=' + encodeURIComponent(beforeId) + '&after=' + encodeURIComponent(afterId));
+    renderTapDiffBox();
+  } catch(e) {
+    toast('Diff 对比失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+function renderTapDiffBox(){
+  const box = document.getElementById('tapDiffBox');
+  const d = TAP_STATE.diffData;
+  if(!box) return;
+  if(!d){ box.innerHTML = ''; return; }
+  const sum = d.summary || {};
+  const msgs = d.messages || {};
+  const tools = d.tools || {};
+  const paramsHtml = (d.params || []).map(p =>
+    '<div><span class="mono">' + esc(p.key) + '</span>: <span class="tap-diff-del">' + esc(p.before == null ? '∅' : p.before) + '</span> → <span class="tap-diff-add">' + esc(p.after == null ? '∅' : p.after) + '</span></div>'
+  ).join('');
+  const addedHtml = (msgs.added || []).map(m =>
+    '<div class="tap-diff-add">+ [' + esc(m.index) + '] ' + esc(m.role) + ': ' + esc(m.preview) + '</div>'
+  ).join('');
+  const removedHtml = (msgs.removed || []).map(m =>
+    '<div class="tap-diff-del">- [' + esc(m.index) + '] ' + esc(m.role) + ': ' + esc(m.preview) + '</div>'
+  ).join('');
+  const changedHtml = (msgs.changed || []).map(m =>
+    '<div class="tap-diff-chg">~ [' + esc(m.index) + '] ' + esc(m.role) + ': ' + esc(m.before) + ' → ' + esc(m.after) + '</div>'
+  ).join('');
+  const sysHtml = (d.system && d.system.changed)
+    ? '<div class="tap-diff-chg">System 变更（' + esc(d.system.before_chars) + ' → ' + esc(d.system.after_chars) + ' 字）</div>'
+    : '';
+  const toolsHtml = [
+    (tools.added || []).length ? '<div class="tap-diff-add">+ 工具: ' + esc(tools.added.join(', ')) + '</div>' : '',
+    (tools.removed || []).length ? '<div class="tap-diff-del">- 工具: ' + esc(tools.removed.join(', ')) + '</div>' : '',
+    (tools.changed || []).length ? '<div class="tap-diff-chg">~ 变更工具: ' + esc(tools.changed.map(x => x.name).join(', ')) + '</div>' : '',
+  ].join('');
+  const hasAny = paramsHtml || sysHtml || addedHtml || removedHtml || changedHtml || toolsHtml;
+
+  box.innerHTML = '<div class="tap-diff-box" style="margin-bottom:10px">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">'
+    +   '<b>Diff：#' + esc((d.before || {}).seq) + ' → #' + esc((d.after || {}).seq) + (d.from_digest ? ' (基于摘要)' : '') + '</b>'
+    +   '<span style="color:var(--dim)">参数 ' + esc(sum.params || 0) + ' · 新增消息 ' + esc(sum.added || 0) + ' · 变更 ' + esc(sum.changed || 0) + ' · 工具 ' + esc(sum.tools || 0) + '</span>'
+    + '</div>'
+    + (hasAny ? (paramsHtml + sysHtml + addedHtml + removedHtml + changedHtml + toolsHtml) : '<div style="color:var(--dim)">两轮请求结构无差异。</div>')
+    + '</div>';
+}
 </script>
 <script>
 /* ============================================================
@@ -24350,7 +25699,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
   'use strict';
 
   var NEXT = !!window.__NEXT_UI__;
-  var MORE_TABS = ['tasks', 'agents', 'media', 'settings', 'logs'];
+  var MORE_TABS = ['tasks', 'agents', 'media', 'settings', 'logs', 'tap'];
 
   function nextCurrentTab(){
     var page = document.querySelector('.main-page.active');
@@ -24365,6 +25714,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     if(id === 'pageMedia') return 'media';
     if(id === 'pageSettings') return 'settings';
     if(id === 'pageLogs') return 'logs';
+    if(id === 'pageTap') return 'tap';
     return '';
   }
 
@@ -24384,7 +25734,8 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     agents: { title: '智能体', desc: '把本机 AI 客户端一键指向当前网关。' },
     media: { title: '媒体', desc: '图片与视频生成任务、额度、价格和账号分配。' },
     settings: { title: '设置', desc: 'API Key、出口、模型、调度和系统选项。' },
-    logs: { title: '日志', desc: '实时运行日志、筛选、导出和落库状态。' }
+    logs: { title: '日志', desc: '实时运行日志、筛选、导出和落库状态。' },
+    tap: { title: '轨迹', desc: 'Trace Tap 抓包会话、双视角详情、轮次 Diff 与导出。' }
   };
 
   function nextHideConflictingSettings(){
@@ -24415,7 +25766,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     try {
       if(typeof _hiddenPages !== 'undefined' && Array.isArray(_hiddenPages)) hidden = _hiddenPages;
     } catch(e){}
-    var order = ['overview', 'gateway', 'accounts', 'analytics', 'tasks', 'agents', 'media', 'settings', 'logs'];
+    var order = ['overview', 'gateway', 'accounts', 'analytics', 'tasks', 'agents', 'media', 'settings', 'logs', 'tap'];
     var firstVisible = '';
     order.forEach(function(key){
       var off = hidden.indexOf(key) >= 0;
@@ -24539,27 +25890,27 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     api: {
       title: 'API 与出口',
       desc: 'API Key、CodeArts、代理槽、账号限额和出站身份。',
-      items: ['API Key', 'CodeArts 接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退']
+      items: ['API Key', 'CodeArts 接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退', '裸模型名跨域负载均衡']
     },
     model: {
       title: '模型与定价',
       desc: '价格估算、Anthropic 适配、思考档位和模型过滤。',
-      items: ['模型价格估算', '启用 Anthropic Messages', '思考等级挡位映射', '按 API Key 过滤模型列表', '只列出可用模型', '文本 / 媒体号池隔离']
+      items: ['模型价格估算', '启用 Anthropic Messages', '思考等级挡位映射', '按 API Key 过滤模型列表', '只列出可用模型', '文本 / 媒体号池隔离', '成本账本与空闲加权调度']
     },
     automation: {
       title: '自动化',
       desc: '每日活跃、全局提示词、本地网络工具和剩余用量调度。',
-      items: ['国际版每日活跃打卡', '选择网页活跃提示词', '全局提示词', '本地网络工具', '剩余用量优先调度']
+      items: ['国际版每日活跃打卡', '选择网页活跃提示词', '算力故障补偿自动领取', '全局提示词', '本地网络工具', '剩余用量优先调度']
     },
     stability: {
       title: '稳定性',
       desc: '额度探针、退避、超时、并发上限和会话粘滞。',
-      items: ['风控连坐暂停保护', '模型额度窗口探针', '出口级瞬时失败退避', '模型额度定时主动查询', '用量聚合保留窗口', '上游响应头超时', '账号级并发上限', '单请求体上限', '更稳的会话粘滞键']
+      items: ['风控连坐暂停保护', '模型额度窗口探针', '出口级瞬时失败退避', '模型额度定时主动查询', '用量聚合保留窗口', '上游响应头超时', '账号级并发上限', '单请求体上限', '更稳的会话粘滞键', '热配置指纹清洗规则']
     },
     system: {
       title: '日志与系统',
-      desc: '日志落库、更新、版本回退和运行信息。',
-      items: ['日志落库', '统计时区', '更新', '版本回退', '运行信息']
+      desc: '日志落库、用量轮转治理、轨迹抓包、更新、版本回退和运行信息。',
+      items: ['用量日志轮转治理', '轨迹抓包回放 (Trace Tap)', '日志落库', '统计时区', '更新', '版本回退', '运行信息']
     }
   };
 

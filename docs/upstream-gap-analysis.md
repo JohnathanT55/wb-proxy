@@ -52,17 +52,17 @@
 | # | 子系统 | 老项目 `wb-proxy v2.1.3`（自维护） | 新方案 `workbuddy2api + manager v2.12.8` | 优势/差距判断 |
 | --- | --- | --- | --- | --- |
 | 1 | 架构与部署 | 单进程一体化（Python + 内置 `wb-tls-bridge` + 单页 `dashboard.html`），单容器无调度冲突 | 三容器（Go `wb2api` + FastAPI/Next.js `manager` + nginx `wb-docker-monitor`），双套调度易互踩、需日志回填、挂载 `docker.sock` 代理 | **老项目架构更简、更适合个人维护** |
-| 2 | 域路由、出站身份、版本、代理与传输 | 3 套出站身份（桌面 `workbuddy` / `vscode` / `cli`）、`wb-tls-bridge` 指纹桥、版本默认 `5.8.3`(CN)/`5.9.4`(Global) 桌面三段 UA、chat 不发 `X-Machine-ID`/`X-Session-ID` 而 billing 发、多出口代理槽位 + `wb_subbridge` 订阅桥 | 桌面版本已跟进 **`5.11.3`**、默认单段 UA（`/v3/config` 强制三段 CLI UA）、`device_headers: hub \| off` 开关、计费与对话指纹统一、`socks5://` 与 `socks5h://` DNS 区分、`http2` 开关、>64KB 非 CLI gzip 请求体 | **老项目身份/TLS/订阅桥更强；新方案版本、UA 策略与 SOCKS5 细节更新** |
-| 3 | 对话/Responses/Anthropic 协议与错误码 | 支持 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`、`parallel_tool_calls` 透传、`11-128` 指纹清洗与 dump、11101 字段规范化（stop/tool_choice/dict）、11148 工具序列修复、socket 空闲超时默认 300s | 新增 `/v2` → `/console` 渠道校验兜底、多模态数组 `system` 搬运抢救（#479）、assistant `<model_identity>` 清洗（#522）、`429 + 6020 queue.waiting` 不罚号（#416）、`11101` 不支持内容类型直返 400（#530）、流式 `tool_calls` 空 `id` 保护（#547）、120s 无有效 `data:` 事件超时 + 客户端断连中止上游、Anthropic/Responses 协议细节补齐（#527） | **新方案在 11 月中~12 月中的上游协议修复显著领先，应优先移植** |
-| 4 | 账号池调度与风控冷却 | `wb_accounts.py` 有硬熔断（3 次 / 30m~6h）、软降权 `degrade`（5 次 / 10m~2h）、`wb_egress.py` 出口退避、会话亲和 `pick_for_session`、`wb_pool_scope` 文本/媒体分池、`realm_fallback_enabled`、低积分与每日限额保护、临期积分优先 | 增加 `idle_weight_per_hour` 空闲加权防饥饿、`cost_explore_interval` 成本探索 + 平均每请求积分口径纠错、`6004` 软窗口过期不抹除硬重置时间（#422）、`session_sticky` TTL/GC；PR #536 `cross_realm`（`off`/`merge`/`cn_first`） | **核心骨架老项目已齐备；新方案强在成本账本纠错、`6004` 保护与空闲加权** |
-| 5 | 计费、积分与用量统计 | `get-user-resource-summary` + 分页拉取免费/付费包、`wb_pricing.py` OpenRouter 价目估算、`/v1/balance-summary`、`/usage/*` 多维统计；**未过滤 `CapacityUnit=point`** | 仅统计 `CapacityUnit` 为 `credit`/`credits`/空（过滤 `point` 资源点包 #534/#535）、积分包按 `CreateTime` 与正向差额记账（#414/#415）、当日到期金额合并（#434）、DeepSeek 官方价目 `pricing.json`、`/v1/credits` 与 `/api/usage/token/`（**暂缓**） | **老项目必须修复 `CapacityUnit` 过滤** |
-| 6 | 鉴权、登录、保活与新号激活 | 扫码登录、静态 API Key（`ck_`/`pt_`）、`wb_atrest.py` 桌面端加密凭证解密、单号 `_refresh_lock`、48h 保活提前量、`wb_scheduler.py` | 保活 72h 提前量 + 14 天保底 + 无到期 24h 节流 + 串行间隔防 429 + refresh 短指纹日志、双进程采纳磁盘新 token、连续 2 次 401 标「需重登」（#515/v2.12.0）、重登严格锁 UID 与 realm（#426）、手机号登录 state TTL 15 分钟、**`global_region.py` 国际版地区完善 + `/billing/ide/trial` 加油包** | **老项目缺国际版地区/trial 激活、保活防 429 节流与 2×401 失活判定** |
-| 7 | 签到、猫猫旅行、任务与活动 | 国内签到、猫猫旅行、`wb_tasks.py` 成长任务（含 `expert_use_*`、`skill_share`、`black_cat` 夜猫子、`school_season` 校园日、补签/抽奖/兑换）、`wb_webagent.py` 国际版网页 ACP 每日活跃 + 300 条随机提示词、`wb_activity.py` 历史记录 | 新增 **活动故障补偿查询/领取**（`/billing/meter/compensation-status`、`/claim-compensation`）、账号级 **`skip_tasks`**（只转发不做任务，保活不断）、独立 `school_open_day_2026.py` 开学季脚本 | **老项目活动主体更全；缺故障补偿领取与 `skip_tasks`** |
+| 2 | 域路由、出站身份、版本、代理与传输 | 3 套出站身份（桌面 `workbuddy` / `vscode` / `cli`）、`wb-tls-bridge` 指纹桥、版本已升级至 `5.11.3`（`WB_UA_STYLE` 默认单段桌面 UA + `/v3/config` 强制三段 CLI UA）、`WB_DEVICE_HEADERS` 开关、多出口代理槽位 + `wb_subbridge` 订阅桥、**Phase 3 已补齐 `socks5://`（本地 DNS）与 `socks5h://`（远端 DNS）区分（保留 TLS SNI/证书校验）** | 桌面版本已跟进 **`5.11.3`**、默认单段 UA（`/v3/config` 强制三段 CLI UA）、`device_headers: hub \| off` 开关、计费与对话指纹统一、`socks5://` 与 `socks5h://` DNS 区分、`http2` 开关、>64KB 非 CLI gzip 请求体 | **老项目身份/TLS/订阅桥更强，版本、UA 策略与 SOCKS5 DNS 区分已追平** |
+| 3 | 对话/Responses/Anthropic 协议与错误码 | 支持 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`、`parallel_tool_calls` 透传、`11-128` 指纹清洗与 dump、`/v2` → `/console` 兜底、多模态数组 `system` 搬运、`<model_identity>` 清洗、`429 + 6020` 免罚、`11101` 直返 400、流式 `tool_calls` 空 `id` 保护、`120s` 空闲超时 + 客户端断连中止、**Phase 3 已支持热配指纹清洗规则（`sanitize_extra_features` / `sanitize_extra_rewrites`）** | `/v2` → `/console` 渠道校验兜底、多模态数组 `system` 搬运抢救（#479）、assistant `<model_identity>` 清洗（#522）、`429 + 6020 queue.waiting` 不罚号（#416）、`11101` 不支持内容类型直返 400（#530）、流式 `tool_calls` 空 `id` 保护（#547）、120s 无有效 `data:` 事件超时 + 客户端断连中止上游、Anthropic/Responses 协议细节补齐（#527） | **核心协议修复与热配指纹规则已对齐** |
+| 4 | 账号池调度与风控冷却 | `wb_accounts.py` 有硬熔断（3 次 / 30m~6h）、软降权 `degrade`（5 次 / 10m~2h）、`wb_egress.py` 出口退避、会话亲和 `pick_for_session`、`wb_pool_scope` 文本/媒体分池、`realm_fallback_enabled`、低积分与每日限额保护、临期积分优先、**Phase 3 已补齐裸模型名跨域均衡 `cross_realm_mode`（`off`/`merge`/`cn_first`）、`wb_cost_ledger.py` 每请求平均积分成本账本 + `idle_weight_per_hour`/`idle_weight_max` 空闲加权** | 增加 `idle_weight_per_hour` 空闲加权防饥饿、`cost_explore_interval` 成本探索 + 平均每请求积分口径纠错、`6004` 软窗口过期不抹除硬重置时间（#422）、`session_sticky` TTL/GC；PR #536 `cross_realm`（`off`/`merge`/`cn_first`） | **核心调度、成本账本、空闲加权与跨域均衡已齐备（`speedhealth` 仍暂缓）** |
+| 5 | 计费、积分与用量统计 | `get-user-resource-summary` + 分页拉取免费/付费包、已过滤 `CapacityUnit=point`（仅计 `credit`/`credits`/空）、`wb_pricing.py` OpenRouter 价目估算、`/v1/balance-summary`、`/usage/*` 多维统计；`/v1/credits` 与 `/api/usage/token/` **暂缓** | 仅统计 `CapacityUnit` 为 `credit`/`credits`/空（过滤 `point` 资源点包 #534/#535）、积分包按 `CreateTime` 与正向差额记账（#414/#415）、当日到期金额合并（#434）、DeepSeek 官方价目 `pricing.json`、`/v1/credits` 与 `/api/usage/token/`（**暂缓**） | **`CapacityUnit` 过滤已修复；客户端余额兼容接口按决策暂缓** |
+| 6 | 鉴权、登录、保活与新号激活 | 扫码登录、静态 API Key（`ck_`/`pt_`）、`wb_atrest.py` 桌面端加密凭证解密、单号 `_refresh_lock`、保活 72h 提前量 + 14 天保底 + 串行防 429 + 连续 2 次 401 标「需重登」、**Phase 3 已补齐 `wb_region.py` 国际版地区完善与 `/billing/ide/trial` 一次性加油包激活（幂等码 `14051`）** | 保活 72h 提前量 + 14 天保底 + 无到期 24h 节流 + 串行间隔防 429 + refresh 短指纹日志、双进程采纳磁盘新 token、连续 2 次 401 标「需重登」（#515/v2.12.0）、重登严格锁 UID 与 realm（#426）、手机号登录 state TTL 15 分钟、**`global_region.py` 国际版地区完善 + `/billing/ide/trial` 加油包** | **保活防 429、失活判定与国际版地区/Trial 激活已齐备** |
+| 7 | 签到、猫猫旅行、任务与活动 | 国内签到、猫猫旅行、`wb_tasks.py` 成长任务（含 `expert_use_*`、`skill_share`、`black_cat` 夜猫子、`school_season` 校园日、补签/抽奖/兑换）、`wb_webagent.py` 国际版网页 ACP 每日活跃 + 300 条随机提示词、`wb_activity.py` 历史记录、**Phase 3 已补齐活动故障补偿查询/自动与手动领取（`/billing/meter/compensation-status`、`/claim-compensation`）及账号级 `skip_tasks`（只转发不做任务、保活不断）** | 新增 **活动故障补偿查询/领取**（`/billing/meter/compensation-status`、`/claim-compensation`）、账号级 **`skip_tasks`**（只转发不做任务，保活不断）、独立 `school_open_day_2026.py` 开学季脚本 | **老项目活动主体更全，故障补偿与 `skip_tasks` 已补齐** |
 | 8 | 模型目录、能力判定与探测 | `/v3/config` 拉取 + 落盘存档、`wb_catalog.py` 内置目录、`wb_modelsdev.py` 四级 context/output 查找、`wb_tiers.py` PRO 档位、`wb_probes.py` 输出上限探测、`wb_quota_scan.py`、`wb_window_probe.py`、模型别名 | `/v3/config` 强制三段 CLI UA（#502）、**`modelrecovery.py` 低频复查 `11102` 误标**、**`native_modalities.json` 权威模态表**（排除视频/图片生成模型进 chat 列表 #461）、`-free` 后缀免费筛选（#446）、模型兜底映射（#173） | **老项目探测体系更强；新方案在 `11102` 自愈、UA 门禁与模态过滤上有补充** |
 | 9 | 扩展能力（媒体/搜索/外部平台/客户端注入） | **独有**：`wb_media*.py` 生图/生视频、`wb_webtools.py` 本地爬虫 `web_search`/`web_fetch`、`wb_codearts*.py` 华为云 CodeArts、`wb_subbridge.py` 代理订阅桥、`wb_agents.py` 本地 CLI/IDE 一键接入 | 上游原生搜索透传 **`/v1/tools/search`**（#430，非本地爬虫）、`keyexport`/`keyimport` 导出到 `cc-switch`/`ZCode` | **老项目扩展能力大幅领先；新方案的 `/v1/tools/search` 可作互补候选** |
 | 10 | 多密钥、安全、CORS 与访问控制 | `wb_settings.py` 多 Key、模型白名单、允许账号列表、每日 Token 限额、单 Key 出口绑定、基础 CORS 前缀（`/v1` 等）、面板 PBKDF2 密码、`WB_TRUSTED_PROXIES` | **数据面 CORS 白名单面板热配**（#445）、**全局入站 IP CIDR 白/黑名单 + 每 Key IP 数上限 + 访问日志**、**登录全局跨 IP 失败限速**（防分布式爆破）、**`WB_KEY_CUSTOM_ENABLED` 自定义 `sk-` 密钥**（#447）、**`tokensvc.py` 管理面作用域化 API Token**、**`GET /api/keys/{id}/usage`**（#531）、红包分发（不建议搬）、物理多上游（个人可不需要） | **新方案在公网暴露安全、管理 Token 与精细限流上更完善** |
-| 11 | 可观测性、测试台与主动告警 | `wb_logstore.py` 可选 SQLite 日志环（已带行数/天数/字节上限）、`11-128` 现场 dump、仪表盘延迟分位统计 | **Trace Tap 轨迹抓包回放**（#410，客户端/网关双视角 + HTML 导出）、**`Playground` 内置聊天测试台**、**TTFB 首帧 vs TTFT 首字分离**、**`accountrisk.py` 持久化风险预警中心**、**`watchdog.py` 上游网页结构指纹监控（LLM/规则 + SMTP/QQ AstrBot 告警）**、**7 天未活动弱提示**（#523）、账号全局备注与拖拽排序 | **新方案在排障体验与主动告警方面领先明显** |
-| 12 | 存储治理、备份与更新机制 | `data/usage/usage.jsonl` **已膨胀至 119.8 MB**（无自动轮转/压缩）、`wb_update_portable.py` 便携更新（原仓库已删库，需改为本地维护） | SQLite `dbmaintenance.py` 自动清理过期行 + 手动 `VACUUM` + WAL 不支持时自动降级 `DELETE`（#538）、`pgsync.py` 异地 PG 备份、Upstash Redis、`updater.py` 签名摘要强校验、多阶段 Alpine 构建 + 静态资源 gzip | **老项目需尽快治理 `usage.jsonl` 体积增长** |
+| 11 | 可观测性、测试台与主动告警 | `wb_logstore.py` 可选 SQLite 日志环（已带行数/天数/字节上限）、`11-128` 现场 dump、仪表盘延迟分位统计、**Phase 3 已补齐按需开启的 `wb_tap.py` Trace Tap 轨迹抓包回放（默认关闭零开销 + 脱敏 + 双视角 + Diff + HTML 导出）** | **Trace Tap 轨迹抓包回放**（#410，客户端/网关双视角 + HTML 导出）、**`Playground` 内置聊天测试台**、**TTFB 首帧 vs TTFT 首字分离**、**`accountrisk.py` 持久化风险预警中心**、**`watchdog.py` 上游网页结构指纹监控（LLM/规则 + SMTP/QQ AstrBot 告警）**、**7 天未活动弱提示**（#523）、账号全局备注与拖拽排序 | **Trace Tap 已追平；Playground、Watchdog 与 Risk 中心留作 Phase 4 候选** |
+| 12 | 存储治理、备份与更新机制 | **Phase 3 已补齐 `wb_usage_gov.py` + `wb_usage_io.py` 对 `usage.jsonl` 的大小/天数原子轮转、gzip 压缩归档与过期清理（兼容增量 checkpoint）**；`wb_update_portable.py` 便携更新（需改为本地维护） | SQLite `dbmaintenance.py` 自动清理过期行 + 手动 `VACUUM` + WAL 不支持时自动降级 `DELETE`（#538）、`pgsync.py` 异地 PG 备份、Upstash Redis、`updater.py` 签名摘要强校验、多阶段 Alpine 构建 + 静态资源 gzip | **`usage.jsonl` 体积治理与 Tap WAL 降级已补齐** |
 
 ---
 
@@ -117,13 +117,13 @@
 11. **设备指纹头 A/B 开关 + 重登 UID/Realm 强校验 + 扫码 state TTL 放宽**（新方案 `#514`、`#516`、`#426`）
     - 增加 `device_headers: hub | off` 开关，方便排查风控与 A/B 对比；从某账号点「重登」时强制锁住原 UID 和 realm，扫错号拒绝覆盖；扫码/手机号短信登录 state TTL 放宽至 15 分钟（900s）。
 
-### P2 —— 运维健壮性与性能体验
+### P2 —— 运维健壮性与性能体验（Phase 3 已完成 12–15；16 留作后续可选）
 
-12. **热配指纹清洗规则**（`sanitize_extra_features` / `sanitize_extra_rewrites`）：腾讯更新渠道校验指纹时无需改代码重新发版。
-13. **`socks5://` 与 `socks5h://` DNS 解析区分**（`#503`）：`socks5://` 本地解析 IP、`socks5h://` 远端解析，TLS SNI 与证书校验保留原域名。
-14. **成本账本指标纠错 + 空闲加权防饥饿**：按「每请求平均积分」而非「积分 ÷ token」比较成本，跳过极小探测请求与单次 0 积分直判免费；引入 `idle_weight_per_hour` 防止新号/低权号长期饥饿。
-15. **`data/usage/usage.jsonl` 体积治理**：备份时该单文件已达 **119.8 MB**（无自动轮转），长期运行会拖慢内存聚合与备份；增加按天数/大小自动归档或滚动裁剪。
-16. **大请求 gzip 与 `11-128` 兼容**（`#297`、`#303`）：非 CLI 身份下超过 64KB 请求体可选 gzip 压缩，并在命中渠道校验时对 gzip 请求体做好解包重试处理。
+12. **热配指纹清洗规则**（`sanitize_extra_features` / `sanitize_extra_rewrites`）：✅ **Phase 3 已完成**（`wb_settings.py` + `wb_proxy.py` + `dashboard.html` 热生效，仅作用于 `system`/`developer`/`assistant`）。
+13. **`socks5://` 与 `socks5h://` DNS 解析区分**（`#503`）：✅ **Phase 3 已完成**（`wb_upstream_pool.py` + `wb_accounts.opener_for_proxy()`，`socks5://` 本地解析 IP、`socks5h://` 远端解析，TLS SNI 与证书校验保留原域名）。
+14. **成本账本指标纠错 + 空闲加权防饥饿**：✅ **Phase 3 已完成**（`wb_cost_ledger.py` + `wb_accounts.py` + `wb_settings.py`，按每请求平均积分评估、过滤 `<50` token 探针与单次 0 积分直判免费；引入 `idle_weight_per_hour` / `idle_weight_max` 平滑加权）。
+15. **`data/usage/usage.jsonl` 体积治理**：✅ **Phase 3 已完成**（`wb_usage_gov.py` + `wb_usage_io.py` + `wb_scheduler.py` + `wb_proxy.py`，支持按 MB/天数原子轮转、`.jsonl.gz` 压缩归档、过期归档清理、`GET /usage/governance` 与 `POST /usage/rotate`，且全量/窗口统计与 checkpoint 兼容归档分段）。
+16. **大请求 gzip 与 `11-128` 兼容**（`#297`、`#303`）：留作后续可选优化（非 CLI 身份下超过 64KB 请求体可选 gzip 压缩）。
 
 ### 已核实无需重复改造的项（老项目已具备）
 
@@ -137,16 +137,17 @@
 
 ## 第 3 章：第二层审查 —— 老项目缺失新功能的分层决策清单
 
-### A. 已确认纳入第二层（4 项）
+### A. 已在 Phase 3 落地（R1 + L2-1 ~ L2-4）
 
-| 编号 | 新特性 | 参考端点 / 实现 | 维护价值 |
+| 编号 | 新特性 | 落地模块 / 端点 | 状态 |
 | --- | --- | --- | --- |
-| L2-1 | **活动故障补偿自动/一键领取** | `POST /billing/meter/compensation-status` 与 `/claim-compensation`（**不带 `/v2`**，基址 `www.codebuddy.cn`） | 几十行即可补齐，故障补偿积分（如 +100）不再静默漏领 |
-| L2-2 | **国际版新号地区完善 + Trial 加油包激活** | `global_region.py`（`/billing/area/get-country-code`、`/console/login/account`、`/auth/realms/copilot/overseas/user/register`、`POST /billing/ide/trial` 幂等码 `14051`） | 添加新国际版账号时自动解除 `region required` 报错并领取一次性 trial 包 |
-| L2-3 | **账号级「只转发、不跑成长任务」开关** | `skip_tasks`（`v2.12.0`） | 企业号（签到恒报 `10001`）或保守养的号可跳过签到/旅行/任务，同时保持 Token 保活与正常转发 |
-| L2-4 | **按需开启的「轨迹抓包回放（Tap）」** | `tap.py`（`#410`，默认关闭零开销） | 完整记录客户端视角 / 网关改写视角 / 上游响应与轮次 diff，支持导出单文件 HTML，自维护排障利器 |
+| R1 | **裸模型名跨域负载均衡（`off` / `merge` / `cn_first`）** | `wb_settings.py`（`cross_realm_mode` 默认 `off`）、`wb_accounts.py`、`wb_pool_text.py`、`wb_proxy.py`（严格低于 `/u/<ref>/`、Key 绑定、`?realm=`、`X-Realm`；独占模型自动直达独占区；`/v1/models` 合并去重）、`dashboard.html` | ✅ **已完成** |
+| L2-1 | **活动故障补偿自动/一键领取** | `wb_tasks.py`（`POST /billing/meter/compensation-status` 与 `/claim-compensation`，不带 `/v2`，基址 `www.codebuddy.cn`）、`wb_scheduler.py`（默认开启自动领 `compensation_auto_claim`）、`wb_proxy.py`（`GET /accounts/compensation`、`POST /accounts/compensation/claim`、`/tasks/compensation`）、`dashboard.html` | ✅ **已完成** |
+| L2-2 | **国际版新号地区完善 + Trial 加油包激活** | `wb_region.py`（`/billing/area/get-country-code`、`/get-user-area-info`、`/console/login/account`、`/auth/realms/copilot/overseas/user/register`、`POST /billing/ide/trial` 幂等码 `14051`）、`wb_accounts.py` 登录钩子、`wb_proxy.py`（`GET /accounts/region/info`、`POST /accounts/region/submit`、`POST /accounts/trial/claim`）、`dashboard.html` | ✅ **已完成** |
+| L2-3 | **账号级「只转发、不跑成长任务」开关** | `skip_tasks` 与 `tasksEnabled` 双向兼容（`wb_accounts.py`、`wb_scheduler.py`、`wb_proxy.py`、`dashboard.html`），关闭任务时不影响 API 转发与 Token 保活 | ✅ **已完成** |
+| L2-4 | **按需开启的「轨迹抓包回放（Tap）」** | `wb_tap.py`（默认关闭零开销、落盘前脱敏、WAL/DELETE 自动降级、Client vs Gateway 双视角、SSE 重建、结构化 Diff、单文件静态 HTML 导出）、`wb_proxy.py`（`/tap/*` + `DELETE /tap/sessions/<id>`）、`dashboard.html`（`轨迹` 主页签） | ✅ **已完成** |
 
-### B. 深挖新发现、待确认是否追加的候选项（5 项）
+### B. Phase 4 候选项（待确认是否追加，L2-5 ~ L2-9）
 
 | 编号 | 新特性 | 参考模块 / 说明 | 适用场景 |
 | --- | --- | --- | --- |
@@ -156,12 +157,13 @@
 | L2-8 | **账号风险持久化预警中心 + 弱提示优化** | `accountrisk.py`、7 天未活动弱提示（`#523`）、当日到期多包合并显示（`#434`）、单号刷新积分、TTFB vs TTFT 首帧/首字分离 | 提升日常巡检可读性与问题定位效率 |
 | L2-9 | **管理面作用域化 API Token + 自定义 `sk-` 密钥 + 兜底模型映射** | `tokensvc.py`、`#447`、`GET /api/keys/{id}/usage`（`#531`）、`modelmap.py` 兜底模型、`native_modalities.json` 模态表 | 方便脚本自动化对接与多客户端迁移 |
 
-### C. 明确暂缓执行（2 项，依用户决定）
+### C. 仍明确暂缓执行（依用户决定）
 
-- **裸模型名跨域负载均衡（`off` / `merge` / `cn_first`）**：PR `#536`
-  - 备注：虽然第 0.2 章已确认新项目的 `no_healthy_account` 主因是长耗时 `sync` 请求打满槽位而非此功能，但按你的决策仍**暂缓引入**；另注意老项目自身已存在 `realm_fallback_enabled`（[wb_settings.py](../app/wb_settings.py#L2306)），实测阶段需顺便核对其当前开关状态。
-- **慢号自动识别临时降权（`speedhealth.py`）+ 客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`）**
-  - 按决策**暂缓执行**，待主代理链路稳定实测后再评估是否启用。
+- **慢号自动识别临时降权（`speedhealth.py`）**
+  - 按决策**继续暂缓执行**，避免高并发长请求场景下误判降权。
+- **客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`）**
+  - 按决策**继续暂缓执行**，现有余额查询统一走 `/v1/balance-summary` 与管理面板。
+- *（注：原暂缓的「裸模型名跨域负载均衡 `off` / `merge` / `cn_first`」已按 Phase 3 需求解冻并落地，默认仍保持 `off` 与现有 `realm_fallback_enabled` 兼容。）*
 
 ### D. 明确不建议照搬（架构冗余 / 商业多租户 / 时效活动）
 
@@ -189,12 +191,13 @@
   - [x] Anthropic / Responses 细节补齐（`top_k`、`strict`、`content_filter` → `incomplete`；经核查 `response.in_progress`、孤儿 `function_call_output`、interleaved thinking 原已具备）
   - [x] 保活防 429 节流（72h 提前量 / 14 天保底 / 无到期 24h 节流 / 1s 串行间隔 / `rt=` 短指纹日志）+ 连续 2 次 401 标「需重登」+ `WB_DEVICE_HEADERS` A/B 开关 + 扫码 state TTL 900s + 重登 `expected_uid` 锁定
   - [x] 核查保留现有 `11102` 模型级免罚与 `6004` 硬重置保护（`clear_error(keep_caps=True)` 已加单测防回归）；`11102` 定时后台复查留作后续可选增强
-- [ ] **Phase 3：已确认的第二层新特性（L2-1 ~ L2-4）+ P2 治理**
-  - [ ] L2-1 活动故障补偿自动/一键领取
-  - [ ] L2-2 国际版地区完善 + Trial 加油包激活
-  - [ ] L2-3 账号级 `skip_tasks` 开关
-  - [ ] L2-4 按需开启的 Trace Tap 轨迹抓包回放
-  - [ ] P2：`usage.jsonl` 轮转裁剪、成本账本纠错、`socks5` vs `socks5h`、热配指纹规则
-- [ ] **Phase 4：按需评估追加项（L2-5 ~ L2-9）与暂缓项解冻**
-  - [ ] 视使用体验决定是否引入 Watchdog、Playground、`/v1/tools/search`、IP CIDR/CORS 热配、Risk 预警中心
-  - [ ] 实测稳定后重新评估暂缓的两项（跨域负载均衡、慢号降权与余额兼容接口）
+- [x] **Phase 3：裸模型名跨域均衡 + 第二层新特性（L2-1 ~ L2-4）+ P2 治理**
+  - [x] R1 裸模型名跨域负载均衡（`cross_realm_mode`: `off` | `merge` | `cn_first`，默认 `off`，尊重 `/u/<ref>/`、Key 绑定、`?realm=`/`X-Realm` 与独占模型；`/v1/models` 合并去重）
+  - [x] L2-1 活动故障补偿自动/一键领取（`compensation-status` / `claim-compensation` 无 `/v2` 前缀，手动端点 + 默认开启定时巡检自动领）
+  - [x] L2-2 国际版地区完善 + Trial 加油包激活（`wb_region.py` + 登录入池钩子 + `/accounts/region/*` & `/accounts/trial/claim` 幂等码 `14051`）
+  - [x] L2-3 账号级 `skip_tasks` 开关（与 `tasksEnabled` 双向兼容，关闭任务不阻塞 API 转发与 Token 保活）
+  - [x] L2-4 按需开启的 Trace Tap 轨迹抓包回放（`wb_tap.py` 默认关闭零开销 + 脱敏 + 双视角 + Diff + 单文件 HTML 导出 + 面板「轨迹」页签）
+  - [x] P2：`usage.jsonl` 轮转压缩清理（`wb_usage_gov.py` + `wb_usage_io.py`）、成本账本每请求平均积分纠错 + 空闲加权（`wb_cost_ledger.py`）、`socks5://` vs `socks5h://` DNS 区分、热配指纹规则（`sanitize_extra_features` / `sanitize_extra_rewrites`）
+- [ ] **Phase 4：按需评估追加项（L2-5 ~ L2-9）与剩余暂缓项**
+  - [ ] 视使用体验决定是否引入 Watchdog、Playground、`/v1/tools/search`、IP CIDR/CORS 热配、Risk 预警中心与管理面作用域 Token（L2-5 ~ L2-9）
+  - [ ] 按需评估仍暂缓的两项：慢号自动降权（`speedhealth`）与客户端余额兼容接口（`/v1/credits`、`/api/usage/token/`）

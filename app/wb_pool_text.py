@@ -19,6 +19,14 @@
 import wb_pool_scope as scope_mod
 
 
+def _realm_matches(account_realm, realm):
+    if realm is None or realm == "":
+        return True
+    if isinstance(realm, str):
+        return account_realm == realm
+    return account_realm in realm
+
+
 def _call_compat(method, *args, **kwargs):
     """Call a pool seam that may predate the optional scope/allowed arguments.
 
@@ -40,7 +48,7 @@ def _call_compat(method, *args, **kwargs):
             message = str(exc)
             if "unexpected keyword argument" not in message:
                 raise
-            rejected = [name for name in ("scope", "allowed", "refresh")
+            rejected = [name for name in ("scope", "allowed", "refresh", "model_resolver")
                         if name in reduced and name in message]
             if not rejected:
                 raise
@@ -48,7 +56,7 @@ def _call_compat(method, *args, **kwargs):
 
 
 def _scoped_legacy_pick(pool, scope, realm=None, exclude=None, model=None,
-                        page=None, allowed=None):
+                        page=None, allowed=None, model_resolver=None):
     """Pick from a legacy pool that does not understand ``scope``.
 
     A stand-in pool in the suite exposes ``accounts`` as a plain list. Filter
@@ -58,9 +66,11 @@ def _scoped_legacy_pick(pool, scope, realm=None, exclude=None, model=None,
     """
     accounts = getattr(pool, "accounts", None)
     if not isinstance(accounts, (list, tuple)):
-        return _call_compat(
-            pool.pick, realm=realm, exclude=exclude, model=model,
-            page=page, allowed=allowed)
+        kwargs = dict(realm=realm, exclude=exclude, model=model,
+                      page=page, allowed=allowed)
+        if model_resolver is not None:
+            kwargs["model_resolver"] = model_resolver
+        return _call_compat(pool.pick, **kwargs)
     # A legacy stand-in may predate the poolScope field entirely. In that
     # case there is no field to filter on, so preserve its old behavior;
     # otherwise a fake pool would silently stop serving every media request.
@@ -74,10 +84,11 @@ def _scoped_legacy_pick(pool, scope, realm=None, exclude=None, model=None,
     for account in wanted:
         if account.uid in excluded:
             continue
-        if not getattr(account, "realm", None) == realm:
+        if not _realm_matches(getattr(account, "realm", None), realm):
             continue
+        eff_model = model_resolver(account) if model_resolver is not None else model
         ready = getattr(account, "ready", None)
-        if ready is not None and not ready(model=model):
+        if ready is not None and not ready(model=eff_model):
             continue
         return account
     return None
@@ -110,7 +121,8 @@ class TextPool(object):
         self.log = log or (lambda msg: None)
 
     # ---------------------------------------------------------------- 选号
-    def pick(self, realm=None, exclude=None, model=None, page=None, allowed=None):
+    def pick(self, realm=None, exclude=None, model=None, page=None, allowed=None,
+             model_resolver=None):
         """从文本号池里挑一个账号，没有可用账号时返回 None。
 
         ``allowed`` 是 API Key 的账号白名单，``exclude`` 是本轮已经试过的账号，
@@ -118,77 +130,85 @@ class TextPool(object):
         """
         if self.pool is None:
             return None
+        extra = {"model_resolver": model_resolver} if model_resolver is not None else {}
         if not scope_mod.separation_enabled():
             return _call_compat(self.pool.pick, realm=realm, exclude=exclude,
-                                model=model, page=page, allowed=allowed)
+                                model=model, page=page, allowed=allowed, **extra)
         if not scope_mod.entry_allows(scope_mod.SCOPE_TEXT):
             # 媒体入口：本进程不服务任何文本模型请求，直接没有候选。
             return None
         try:
             return self.pool.pick(realm=realm, exclude=exclude, model=model,
                                   page=page, allowed=allowed,
-                                  scope=scope_mod.SCOPE_TEXT)
+                                  scope=scope_mod.SCOPE_TEXT, **extra)
         except TypeError as exc:
             if "unexpected keyword argument" not in str(exc):
                 raise
             return _scoped_legacy_pick(
                 self.pool, scope_mod.SCOPE_TEXT, realm=realm, exclude=exclude,
-                model=model, page=page, allowed=allowed)
+                model=model, page=page, allowed=allowed,
+                model_resolver=model_resolver)
 
     def pick_for_session(self, realm=None, session_key=None, exclude=None,
-                         model=None, page=None, allowed=None):
+                         model=None, page=None, allowed=None, model_resolver=None):
         """一轮对话的选号：优先沿用这条会话上一轮用的账号。"""
         if self.pool is None:
             return None
+        extra = {"model_resolver": model_resolver} if model_resolver is not None else {}
         if not scope_mod.separation_enabled():
             return _call_compat(
                 self.pool.pick_for_session,
                 realm=realm, session_key=session_key, exclude=exclude,
-                model=model, page=page, allowed=allowed)
+                model=model, page=page, allowed=allowed, **extra)
         if not scope_mod.entry_allows(scope_mod.SCOPE_TEXT):
             return None
         try:
             return self.pool.pick_for_session(
                 realm=realm, session_key=session_key, exclude=exclude,
                 model=model, page=page, allowed=allowed,
-                scope=scope_mod.SCOPE_TEXT)
+                scope=scope_mod.SCOPE_TEXT, **extra)
         except TypeError as exc:
             if "unexpected keyword argument" not in str(exc):
                 raise
             return _scoped_legacy_pick(
                 self.pool, scope_mod.SCOPE_TEXT, realm=realm, exclude=exclude,
-                model=model, page=page, allowed=allowed)
+                model=model, page=page, allowed=allowed,
+                model_resolver=model_resolver)
 
-    def count_ready(self, realm=None, model=None, allowed=None, refresh=True):
+    def count_ready(self, realm=None, model=None, allowed=None, refresh=True,
+                    model_resolver=None):
         """文本号池里此刻能用的账号数（面板 / 总并发都用这个口径）。"""
         if self.pool is None:
             return 0
+        extra = {"model_resolver": model_resolver} if model_resolver is not None else {}
         if not scope_mod.separation_enabled():
             return _call_compat(self.pool.count_ready, realm, model=model,
-                                allowed=allowed, refresh=refresh)
+                                allowed=allowed, refresh=refresh, **extra)
         if not scope_mod.entry_allows(scope_mod.SCOPE_TEXT):
             return 0
         try:
             return self.pool.count_ready(
                 realm, model=model, allowed=allowed, refresh=refresh,
-                scope=scope_mod.SCOPE_TEXT)
+                scope=scope_mod.SCOPE_TEXT, **extra)
         except TypeError as exc:
             if "unexpected keyword argument" not in str(exc):
                 raise
             accounts = getattr(self.pool, "accounts", None)
             if not isinstance(accounts, (list, tuple)):
                 return _call_compat(self.pool.count_ready, realm, model=model,
-                                    allowed=allowed, refresh=refresh)
+                                    allowed=allowed, refresh=refresh, **extra)
             has_scope = any(hasattr(a, "pool_scope") for a in accounts)
             return sum(
                 1 for account in accounts
                 if (not has_scope or scope_mod.in_scope(
                     account, scope_mod.SCOPE_TEXT))
-                and getattr(account, "realm", None) == realm
+                and _realm_matches(getattr(account, "realm", None), realm)
                 and getattr(account, "enabled", True)
                 and getattr(account, "access_token", "")
                 and (allowed is None or account.uid in allowed)
-                and account.ready(model=model, refresh=refresh))
+                and account.ready(
+                    model=(model_resolver(account) if model_resolver is not None else model),
+                    refresh=refresh))
 
     # ---------------------------------------------------------------- 准入
     def require(self, account):
