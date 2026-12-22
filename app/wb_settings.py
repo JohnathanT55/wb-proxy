@@ -154,8 +154,20 @@ REALM_FALLBACK_ENABLED_KEY = "realm_fallback_enabled"
 # 缓存命中率从 99% 掉到 0、TTFT 从 1.5s 涨到 5-6s。也就是说「并发越高」反而让
 # 每个请求更慢。设成 1 时两个会话自然分到两个账号，各走各的缓存。
 ACCOUNT_MAX_CONCURRENT_KEY = "account_max_concurrent"
-#: 上限值域：0 = 不限；1..10 是「每账号同时几个」。10 只是防手滑的上界。
-ACCOUNT_MAX_CONCURRENT_MAX = 10
+#: 上限值域：0 = 不限；1..50 是「每账号同时几个」。
+ACCOUNT_MAX_CONCURRENT_MAX = 50
+ACCOUNT_MAX_CONCURRENT_CN_KEY = "account_max_concurrent_cn"
+ACCOUNT_MAX_CONCURRENT_INTL_KEY = "account_max_concurrent_intl"
+ACCOUNT_SLOT_WAIT_SECONDS_KEY = "account_slot_wait_seconds"
+DEFAULT_ACCOUNT_SLOT_WAIT_SECONDS = 2.0
+MAX_ACCOUNT_SLOT_WAIT_SECONDS = 30.0
+REASONING_FALLBACK_TO_CONTENT_KEY = "reasoning_fallback_to_content"
+UPDATE_REPOSITORY_KEY = "update_repository"
+MODEL_FALLBACK_MAP_KEY = "model_fallback_map"
+MODEL_RECOVERY_ENABLED_KEY = "model_recovery_enabled"
+LARGE_BODY_GZIP_ENABLED_KEY = "large_body_gzip_enabled"
+WATCHDOG_CONFIG_KEY = "watchdog"
+_UPDATE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 
 
 DESKTOP_CHAT_COMPAT_KEY = "desktop_chat_compat"
@@ -3947,3 +3959,181 @@ def set_sanitize_extra_rewrites(accounts_dir, items):
         data[SANITIZE_EXTRA_REWRITES_KEY] = cleaned
         save(accounts_dir, data)
     return cleaned
+
+
+def _read_optional_realm_concurrent(accounts_dir, key):
+    value = load(accounts_dir).get(key)
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > ACCOUNT_MAX_CONCURRENT_MAX:
+        return None
+    return value
+
+
+def _write_optional_realm_concurrent(accounts_dir, key, value):
+    if value is None or value == "":
+        with _lock:
+            data = load(accounts_dir)
+            data.pop(key, None)
+            save(accounts_dir, data)
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s must be a whole number or null" % key)
+    if value < 0 or value > ACCOUNT_MAX_CONCURRENT_MAX:
+        raise ValueError("%s must be between 0 and %d" % (key, ACCOUNT_MAX_CONCURRENT_MAX))
+    with _lock:
+        data = load(accounts_dir)
+        data[key] = value
+        save(accounts_dir, data)
+    return value
+
+
+def account_max_concurrent_cn(accounts_dir):
+    return _read_optional_realm_concurrent(accounts_dir, ACCOUNT_MAX_CONCURRENT_CN_KEY)
+
+
+def set_account_max_concurrent_cn(accounts_dir, value):
+    return _write_optional_realm_concurrent(accounts_dir, ACCOUNT_MAX_CONCURRENT_CN_KEY, value)
+
+
+def account_max_concurrent_intl(accounts_dir):
+    return _read_optional_realm_concurrent(accounts_dir, ACCOUNT_MAX_CONCURRENT_INTL_KEY)
+
+
+def set_account_max_concurrent_intl(accounts_dir, value):
+    return _write_optional_realm_concurrent(accounts_dir, ACCOUNT_MAX_CONCURRENT_INTL_KEY, value)
+
+
+def effective_account_max_concurrent(accounts_dir, realm=None):
+    r = str(realm or "").strip().lower()
+    if r == "cn":
+        override = account_max_concurrent_cn(accounts_dir)
+        if override is not None:
+            return override
+    elif r in ("intl", "global"):
+        override = account_max_concurrent_intl(accounts_dir)
+        if override is not None:
+            return override
+    return account_max_concurrent(accounts_dir)
+
+
+def account_slot_wait_seconds(accounts_dir):
+    return _read_bounded_float(
+        accounts_dir, ACCOUNT_SLOT_WAIT_SECONDS_KEY,
+        DEFAULT_ACCOUNT_SLOT_WAIT_SECONDS, 0.0, MAX_ACCOUNT_SLOT_WAIT_SECONDS)
+
+
+def set_account_slot_wait_seconds(accounts_dir, value):
+    return _write_bounded_float(
+        accounts_dir, ACCOUNT_SLOT_WAIT_SECONDS_KEY, value,
+        0.0, MAX_ACCOUNT_SLOT_WAIT_SECONDS)
+
+
+def reasoning_fallback_to_content(accounts_dir):
+    return load(accounts_dir).get(REASONING_FALLBACK_TO_CONTENT_KEY) is True
+
+
+def set_reasoning_fallback_to_content(accounts_dir, enabled):
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data[REASONING_FALLBACK_TO_CONTENT_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def _normalize_update_repo(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("https://github.com/"):
+        text = text[len("https://github.com/"):].strip("/")
+    elif text.startswith("http://github.com/"):
+        text = text[len("http://github.com/"):].strip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text if _UPDATE_REPO_RE.fullmatch(text) else None
+
+
+def update_repository(accounts_dir):
+    normalized = _normalize_update_repo(load(accounts_dir).get(UPDATE_REPOSITORY_KEY))
+    return normalized or ""
+
+
+def set_update_repository(accounts_dir, value):
+    normalized = _normalize_update_repo(value)
+    if normalized is None:
+        raise ValueError("update_repository must be empty or 'owner/repo'")
+    with _lock:
+        data = load(accounts_dir)
+        if normalized:
+            data[UPDATE_REPOSITORY_KEY] = normalized
+        else:
+            data.pop(UPDATE_REPOSITORY_KEY, None)
+        save(accounts_dir, data)
+    return normalized
+
+
+def model_fallback_map(accounts_dir):
+    import wb_modelmap
+    return wb_modelmap.clean_fallback_map(load(accounts_dir).get(MODEL_FALLBACK_MAP_KEY))
+
+
+def set_model_fallback_map(accounts_dir, raw):
+    if not isinstance(raw, dict):
+        raise ValueError("model_fallback_map must be an object")
+    import wb_modelmap
+    cleaned = wb_modelmap.clean_fallback_map(raw)
+    with _lock:
+        data = load(accounts_dir)
+        data[MODEL_FALLBACK_MAP_KEY] = cleaned
+        save(accounts_dir, data)
+    return cleaned
+
+
+def model_recovery_enabled(accounts_dir):
+    value = load(accounts_dir).get(MODEL_RECOVERY_ENABLED_KEY)
+    return True if value is None else (value is not False)
+
+
+def set_model_recovery_enabled(accounts_dir, enabled):
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data[MODEL_RECOVERY_ENABLED_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def large_body_gzip_enabled(accounts_dir):
+    value = load(accounts_dir).get(LARGE_BODY_GZIP_ENABLED_KEY)
+    return True if value is None else (value is not False)
+
+
+def set_large_body_gzip_enabled(accounts_dir, enabled):
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data[LARGE_BODY_GZIP_ENABLED_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def watchdog_config(accounts_dir):
+    import wb_watchdog
+    return wb_watchdog.normalize_config(load(accounts_dir).get(WATCHDOG_CONFIG_KEY))
+
+
+def set_watchdog_config(accounts_dir, raw):
+    if not isinstance(raw, dict):
+        raise ValueError("watchdog config must be an object")
+    import wb_watchdog
+    with _lock:
+        data = load(accounts_dir)
+        existing = data.get(WATCHDOG_CONFIG_KEY)
+        normalized = wb_watchdog.normalize_config(raw, existing=existing)
+        data[WATCHDOG_CONFIG_KEY] = normalized
+        save(accounts_dir, data)
+    return normalized

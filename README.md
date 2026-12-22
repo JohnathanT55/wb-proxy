@@ -53,6 +53,7 @@
 
 ## 维护文档
 
+- [MEDIA_GUIDE.md](docs/MEDIA_GUIDE.md)：媒体与生视频 OpenAI 兼容接口调用指南（`/v1/media/models`、生图/改图、异步视频轮询、积分预估字段与安全限制）。
 - [upstream-gap-analysis.md](docs/upstream-gap-analysis.md)：`wb-proxy v2.1.3` 与 `workbuddy2api + workbuddy-manager v2.12.8` 的全维度差距审查、Unraid 现场故障根因（签到 429 与 `no_healthy_account`）、第一/二层改动清单、暂缓项与分阶段路线图。
 - [upstream-gap-analysis.md](docs/upstream-gap-analysis.md)：Phase 0 基线实测报告（`wb-proxy` 双区接口连通性、Token 分叉哈希比对、积分包裹 `CapacityUnit` 检查、三处重叠调度与自动更新报错根因）。
 

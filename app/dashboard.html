@@ -5724,8 +5724,9 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <span class="console-wordmark">WorkBuddy<span>API HUB</span></span>
     </div>
     <div class="console-service"><span id="consoleStatusSlot"></span><span>本地网关</span><span class="console-port" id="consolePort">8788</span></div>
-    <a class="gh-link" href="https://github.com/example/wb-proxy" target="_blank" rel="noopener noreferrer"
-       title="查看 WorkBuddy 项目仓库" aria-label="WorkBuddy 项目仓库">
+    <span id="hdrBuildBadge" class="console-port" style="margin-left:6px;opacity:.85" title="自维护构建版本">local</span>
+    <a class="gh-link" id="hdrRepoLink" href="#" target="_blank" rel="noopener noreferrer"
+       style="display:none" title="查看自有 GitHub 仓库" aria-label="自有 GitHub 仓库">
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
       </svg>
@@ -5884,9 +5885,9 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </button>
     </nav>
     <div class="next-sidebar-foot">
-      <a class="next-side-link" href="https://github.com/example/wb-proxy" target="_blank" rel="noopener noreferrer">
+      <a class="next-side-link" id="nextRepoLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        WorkBuddy 仓库
+        <span id="nextRepoLabel">自维护构建</span>
       </a>
       <button type="button" class="next-side-link" onclick="toggleConsoleWindow()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/></svg>
@@ -6360,6 +6361,17 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
              title="按分组把账号列表切成可折叠的小节；想改分组，点每行账号上的「分组」">按分组查看</button>
     </div>
     </div>
+  </div>
+  <div id="accountRiskBar" style="margin-bottom:10px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);display:none">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div style="font-size:12px"><strong>风险预警中心</strong> <span id="accountRiskSummary" style="color:var(--warn)"></span></div>
+      <div style="display:flex;gap:6px">
+        <button type="button" class="sec mini" onclick="toggleRiskDetails()">展开/收起</button>
+        <button type="button" class="sec mini" onclick="ackAllAccountRisks()">全部已读</button>
+        <button type="button" class="sec mini" onclick="clearAccountRisks()">清空</button>
+      </div>
+    </div>
+    <div id="accountRiskList" style="display:none;margin-top:8px;font-size:12px;max-height:200px;overflow:auto"></div>
   </div>
     <div id="accounts"></div>
       </div>
@@ -8033,10 +8045,51 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
             <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px">
-              <input id="setAccountConcurrent" type="number" min="0" max="10" step="1" style="width:90px">
-              个 / 账号
+              全局
+              <input id="setAccountConcurrent" type="number" min="0" max="50" step="1" style="width:70px">
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px" title="留空表示继承全局；填 0 表示明确不限">
+              CN
+              <input id="setAccountConcurrentCn" type="number" min="0" max="50" step="1" placeholder="继承" style="width:70px">
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px" title="留空表示继承全局；填 0 表示明确不限">
+              Intl/Global
+              <input id="setAccountConcurrentIntl" type="number" min="0" max="50" step="1" placeholder="继承" style="width:70px">
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;min-height:40px" title="槽位满载时排队等待秒数 (0~30)">
+              等待(s)
+              <input id="setAccountSlotWait" type="number" min="0" max="30" step="0.5" style="width:70px">
             </label>
             <button onclick="saveAccountConcurrent(this)">保存</button>
+          </div>
+        </div>
+      </section>
+
+      <section data-cat="models">
+        <h2 style="margin:0 0 10px 0">入站兼容、兜底映射与大请求策略</h2>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+            <input id="setReasoningFallback" type="checkbox" style="width:16px;height:16px">
+            思考内容兜底为正文（当模型只输出 reasoning_content 且 content 为空、无 tool_calls 时回填正文）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+            <input id="setLargeBodyGzip" type="checkbox" style="width:16px;height:16px">
+            大请求自动 Gzip（非 CLI 身份请求体 &gt; 64KB 自动 gzip；遇 11-128 自动解包重试）
+          </label>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+              <input id="setModelRecoveryEnabled" type="checkbox" style="width:16px;height:16px">
+              11102 模型失效低频自动复查自愈
+            </label>
+            <button type="button" class="sec mini" onclick="runModelRecoveryNow(this)">立即复查</button>
+            <span id="setModelRecoveryState" style="font-size:12px;color:var(--dim)"></span>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--dim);margin-bottom:4px">兜底模型映射 JSON（如 <code>{"claude-*": "deepseek-v4.1-flash", "*": "hy4-preview"}</code>）</div>
+            <textarea id="setModelFallbackMap" class="mono" rows="3" style="width:100%;max-width:600px" placeholder="{}"></textarea>
+          </div>
+          <div>
+            <button onclick="savePhase4CompatSettings(this)">保存策略</button>
           </div>
         </div>
       </section>
@@ -8222,6 +8275,14 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <button onclick="saveUpdateCheckEnabled(this)">保存</button>
         </div>
         <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">自有 GitHub 更新仓库（<code>owner/repo</code>，留空则关闭远程检查）</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input id="setUpdateRepoInput" type="text" placeholder="留空则关闭远程检查；可填自有 GitHub 仓库 owner/repo"
+                   style="min-width:300px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+            <button onclick="saveUpdateRepository(this)">保存</button>
+          </div>
+        </div>
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
           <div style="font-size:12px;color:var(--dim);margin-bottom:4px">检查更新使用的出口</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <select id="setUpdateProxySlot"
@@ -8274,6 +8335,49 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           </tbody>
         </table>
         <div id="setRollbackHint" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
+      </section>
+
+      <section data-cat="system">
+        <h2>上游改版监控（Watchdog）</h2>
+        <div style="font-size:12px;color:var(--dim);margin-bottom:10px">定期抓取上游结构指纹与只读故障补偿状态；支持规则判读、可选 LLM 解读及 SMTP / QQ AstrBot 通知。</div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input id="wdEnabled" type="checkbox"> 启用定时监控</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px">间隔(h)<input id="wdInterval" type="number" min="1" max="168" style="width:70px"></label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input id="wdCheckComp" type="checkbox"> 只读检查补偿活动</label>
+        </div>
+        <div style="margin-bottom:8px">
+          <div style="font-size:12px;color:var(--dim)">监控目标 URL（每行一个，仅公网 http/https，逐跳防 SSRF）</div>
+          <textarea id="wdTargets" class="mono" rows="2" style="width:100%;max-width:640px"></textarea>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:10px;font-size:12px">
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label><input id="wdLlmEnabled" type="checkbox"> LLM 判读</label>
+            <input id="wdLlmBase" type="text" placeholder="Base URL (https://.../v1)" style="width:100%;margin-top:4px">
+            <input id="wdLlmModel" type="text" placeholder="Model" style="width:100%;margin-top:4px">
+            <input id="wdLlmKey" type="password" placeholder="API Key (留空/****保留原值)" style="width:100%;margin-top:4px">
+          </div>
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label><input id="wdSmtpEnabled" type="checkbox"> SMTP 邮件告警</label>
+            <input id="wdSmtpHost" type="text" placeholder="Host" style="width:100%;margin-top:4px">
+            <input id="wdSmtpPort" type="number" placeholder="Port (587)" style="width:100%;margin-top:4px">
+            <input id="wdSmtpUser" type="text" placeholder="Username" style="width:100%;margin-top:4px">
+            <input id="wdSmtpPass" type="password" placeholder="Password (留空/****保留原值)" style="width:100%;margin-top:4px">
+            <input id="wdSmtpTo" type="text" placeholder="收件邮箱" style="width:100%;margin-top:4px">
+          </div>
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label><input id="wdBotEnabled" type="checkbox"> QQ AstrBot Webhook</label>
+            <input id="wdBotUrl" type="text" placeholder="Webhook URL" style="width:100%;margin-top:4px">
+            <input id="wdBotTarget" type="text" placeholder="Target ID" style="width:100%;margin-top:4px">
+            <input id="wdBotToken" type="password" placeholder="Token (留空/****保留原值)" style="width:100%;margin-top:4px">
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button onclick="saveWatchdogConfig(this)">保存监控配置</button>
+          <button class="sec" onclick="runWatchdogNow(this)">立即检查</button>
+          <button class="sec" onclick="ackWatchdogBaselines(this)">接受当前基线</button>
+          <button class="sec" onclick="testWatchdogNotify(this)">测试通知</button>
+        </div>
+        <div id="wdStatusText" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
       </section>
 
       <section data-cat="system">
@@ -12617,14 +12721,23 @@ function accountRow(a){
   }
   const cred = a.credits;
   let expBadge = '';
-  if(cred && cred.earliest_expiring && cred.earliest_expiring.days_left !== undefined && cred.earliest_expiring.days_left !== null){
+  if(cred && cred.expiring_today && Number(cred.expiring_today.count || 0) > 0){
+    const et = cred.expiring_today;
+    const label = Number(et.count) > 1
+      ? ('今日到期 ' + fmt(et.remain) + ' (' + et.count + '包)')
+      : ('今日到期 ' + fmt(et.remain));
+    expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="' + esc((et.packages || []).map(p => (p.name || '包') + ': ' + p.remain).join(' / ')) + '">' + esc(label) + '</span>';
+  } else if(cred && cred.earliest_expiring && cred.earliest_expiring.days_left !== undefined && cred.earliest_expiring.days_left !== null){
     const d = Number(cred.earliest_expiring.days_left);
+    const sameRem = cred.earliest_expiring.same_day_remain ?? cred.earliest_expiring.remain;
+    const sameCnt = Number(cred.earliest_expiring.same_day_count || 1);
+    const extraPkg = sameCnt > 1 ? (' · 共' + sameCnt + '包/' + fmt(sameRem) + '分') : '';
     if(d <= 3 && d >= 0){
       const expEnd = String(cred.earliest_expiring.cycle_end_time || '');
-      expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + d.toFixed(1) + '天)">临期</span>';
+      expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + d.toFixed(1) + '天' + esc(extraPkg) + ')">临期' + (sameCnt > 1 ? '(' + sameCnt + '包)' : '') + '</span>';
     } else if(d <= 7 && d >= 0){
       const expEnd = String(cred.earliest_expiring.cycle_end_time || '');
-      expBadge = '<span class="badge mini warn" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + Math.ceil(d) + '天)">7天内到期</span>';
+      expBadge = '<span class="badge mini warn" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + Math.ceil(d) + '天' + esc(extraPkg) + ')">7天内到期' + (sameCnt > 1 ? '(' + sameCnt + '包)' : '') + '</span>';
     }
   }
   // 账号档位（#505）读自上游计费摘要，包名原样显示（国际版 Free、国内版体验版），
@@ -12685,7 +12798,7 @@ function accountRow(a){
           : '当前参与签到 / 成长任务 / 猫猫旅行 / 每日活跃 / 补偿任务；点一下切换为「只转发/跳过任务」（保持转发与保活）') + '"'
       + ' onclick="toggleAccountTasks(&quot;' + uidAttr + '&quot;,' + (isSkipTasks ? 'true' : 'false') + ')">'
       + (isSkipTasks ? '只转发·跳过任务' : '任务开') + '</span>');
-  return '<tr' + (alertRows ? ' class="has-alert"' : '') + '>'
+  return '<tr data-uid="' + uidAttr + '" draggable="true" ondragstart="acctDragStart(event)" ondragover="acctDragOver(event)" ondrop="acctDrop(event)"' + (alertRows ? ' class="has-alert"' : '') + '>'
     // 勾选列：固定在最左侧，表头有全选框。批量操作（刷新 / 测试 / 启停 /
     // 挪号池）都以勾选为准，所以这一列始终渲染。
     + '<td class="acct-check" style="text-align:center">'
@@ -12702,7 +12815,11 @@ function accountRow(a){
     // 号池标签始终显示：它是账号的归属标记，也是「移入媒体池 / 移入文本池」的
     // 结果回显。隔离关着时它只表示归属，不限制派发。
     +     poolChip('acct-pool-inline', a, uidAttr)
+    +     '<span class="acct-drag-handle" title="拖拽调整显示顺序（不影响负载均衡）" style="cursor:grab;color:var(--dim);margin-right:4px;user-select:none">⋮⋮</span>'
     +     '<span class="acct-name" title="' + esc(a.nickname) + '">' + esc(a.nickname) + '</span>'
+    +     (a.inactiveWarning
+          ? '<span class="badge mini warn" title="超过 ' + esc(String(a.inactiveDays ?? 7)) + ' 天未产生转发活动（仅弱提示，不影响调度）">7天+未活动</span>'
+          : '')
     // 静态 API Key 账号：没有登录身份，也没有签到/成长体系，标出来省得当成
     // 普通 OAuth 号去点「重新登录」。悬停给出脱敏后的凭证，方便对上是哪一把。
     +     (a.apiKey
@@ -12763,6 +12880,7 @@ function accountRow(a){
     +     (isTokenBad
           ? '<button class="bad mini" onclick="openLoginModal(&quot;' + realmAttr + '&quot;)" title="凭证已失效，点击重新扫码授权并自动更新该账号">重新登录</button>'
           : '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新凭证</button>')
+    +     '<button class="sec mini" onclick="refreshOneCredits(&quot;' + uidAttr + '&quot;, this)" title="仅刷新该账号积分余额与到期套餐">刷积分</button>'
     +     '<button class="sec mini" onclick="syncProfile(&quot;' + uidAttr + '&quot;, this)" title="从 Web 控制台同步最新昵称（改名后免重登）">同步昵称</button>'
     +     (a.realm === 'cn' && !a.apiKey
             ? '<button class="sec mini" onclick="openCompensationModal(&quot;' + uidAttr + '&quot;)" title="只读查询并按需领取国内版算力故障补偿">补偿</button>'
@@ -13488,12 +13606,18 @@ function renderAccounts(){
   list = list.filter(accountMatchesFilters);
   const filterCount = document.getElementById('accountFilterCount');
   if(filterCount) filterCount.textContent = '显示 ' + list.length + ' / ' + unfilteredCount + ' 个账号';
-  // 排序：停用的永远沉底（备注/权重再高也一样）→ 备注是启用组内的加分项
-  // （有备注的账号只在同权重时排前面，不再全局置顶）→ 权重高的在前 →
-  // 同权重保持服务端顺序稳定，表格不乱跳。
+  // 排序：停用的永远沉底 → 若账号已设置自定义拖拽顺序 sortOrder 则优先尊重 →
+  // 否则保持原有（备注 → 权重 → 服务端顺序）回退。
   list = list.map((a, i) => [a, i])
     .sort((x, y) => {
       if(x[0].enabled !== y[0].enabled) return x[0].enabled ? -1 : 1;
+      const ox = (typeof x[0].sortOrder === 'number') ? x[0].sortOrder : null;
+      const oy = (typeof y[0].sortOrder === 'number') ? y[0].sortOrder : null;
+      if(ox !== null || oy !== null){
+        if(ox === null) return 1;
+        if(oy === null) return -1;
+        if(ox !== oy) return ox - oy;
+      }
       const nx = x[0].note ? 0 : 1, ny = y[0].note ? 0 : 1;
       if(nx !== ny) return nx - ny;
       const wx = Number(x[0].weight || 1) || 1, wy = Number(y[0].weight || 1) || 1;
@@ -15131,9 +15255,18 @@ function renderCreditsDetail(credits, acct){
       }
     }
 
-    if(ep && ep.days_left !== undefined && ep.days_left !== null){
+    if(credits.expiring_today && Number(credits.expiring_today.count || 0) > 0){
+      const et = credits.expiring_today;
+      elExpVal.textContent = "今日到期 " + fmt(et.remain) + " 积分";
+      elExpVal.style.color = "var(--bad)";
+      elExpSub.textContent = "共 " + et.count + " 个包将于今日 (" + esc(et.date || '') + ") 到期";
+      elExpSub.title = (et.packages || []).map(p => (p.name || '套餐包') + ': ' + p.remain).join('\n');
+    } else if(ep && ep.days_left !== undefined && ep.days_left !== null){
       const days = Number(ep.days_left);
       const endStr = String(ep.cycle_end_time || '');
+      const sameCnt = Number(ep.same_day_count || 1);
+      const sameRem = ep.same_day_remain ?? ep.remain;
+      const remLabel = sameCnt > 1 ? (fmt(sameRem) + " 积分（" + sameCnt + "包合并）") : (fmt(ep.remain) + " 积分");
       if(days < 0){
         elExpVal.textContent = "已有包过期";
         elExpVal.style.color = "var(--bad)";
@@ -15141,15 +15274,15 @@ function renderCreditsDetail(credits, acct){
       } else if(days <= 3){
         elExpVal.textContent = "剩 " + days.toFixed(1) + " 天";
         elExpVal.style.color = "var(--bad)";
-        elExpSub.textContent = esc(endStr.slice(5, 16)) + " · " + fmt(ep.remain) + " 积分即将到期";
+        elExpSub.textContent = esc(endStr.slice(5, 16)) + " · " + remLabel + "即将到期";
       } else if(days <= 7){
         elExpVal.textContent = "剩 " + Math.ceil(days) + " 天";
         elExpVal.style.color = "var(--warn)";
-        elExpSub.textContent = esc(endStr.slice(5, 10)) + " 到期 · " + fmt(ep.remain) + " 积分";
+        elExpSub.textContent = esc(endStr.slice(5, 10)) + " 到期 · " + remLabel;
       } else {
         elExpVal.textContent = "剩 " + Math.floor(days) + " 天";
         elExpVal.style.color = "var(--fg)";
-        elExpSub.textContent = esc(endStr.slice(5, 10)) + " 到期 · " + fmt(ep.remain) + " 积分";
+        elExpSub.textContent = esc(endStr.slice(5, 10)) + " 到期 · " + remLabel;
       }
       elExpSub.title = (ep.name || "") + " (" + endStr + ")";
     } else {
@@ -15908,7 +16041,7 @@ async function refreshInner(gen){
   lastRecentFp = recentFp;
   COST_TIP_ROWS.clear();
   const buildRecentTable = tableRows => (RECENT_RENDER.tableRows = tableRows).length ?
-    '<table class="data-cards"><thead><tr><th>时间</th><th>模型</th><th>推理强度</th><th>账号</th><th>API Key</th><th>模式</th><th>结果</th><th>耗时</th><th>首字</th><th>速度</th><th>输入</th><th>输出</th><th>思考</th><th>缓存</th><th>总 token</th><th>积分</th><th class="pricing-col" style="color:var(--warn)">估算价格</th></tr></thead><tbody>'
+    '<table class="data-cards"><thead><tr><th>时间</th><th>模型</th><th>推理强度</th><th>账号</th><th>API Key</th><th>模式</th><th>结果</th><th>耗时</th><th>首帧</th><th>首字</th><th>速度</th><th>输入</th><th>输出</th><th>思考</th><th>缓存</th><th>总 token</th><th>积分</th><th class="pricing-col" style="color:var(--warn)">估算价格</th></tr></thead><tbody>'
     + tableRows.map((r, i) => {
         // 关闭时不登记悬停明细，也不挂 data-cost-key：列还在（观感不变），
         // 但没有任何可解释的价格，省掉整张表的明细构建与 hover 开销。
@@ -15923,6 +16056,7 @@ async function refreshInner(gen){
         + '<td data-label="模式"><span class="badge ' + (r.stream?'s':'') + '">' + (r.stream?'流式':'非流式') + '</span></td>'
         + '<td data-label="结果">' + outcomeBadge(r, i) + '</td>'
         + '<td class="c-elapsed" data-label="耗时">' + ms(r.elapsed_ms) + '</td>'
+        + '<td class="c-ttfb" data-label="首帧">' + ms(r.ttfb_ms) + '</td>'
         + '<td class="c-ttft" data-label="首字">' + ms(r.ttft_ms) + '</td>'
         + '<td data-label="速度">' + (r.tokens_per_sec ? r.tokens_per_sec.toFixed(1) : '—') + '</td>'
         + '<td data-label="输入">' + fmt(r.prompt_tokens) + '</td>'
@@ -18052,11 +18186,47 @@ async function loadSettings(showToast, opts){
       const accountConcurrent = (typeof data.account_max_concurrent === 'number') ? data.account_max_concurrent : 0;
       const accountConcurrentInput = document.getElementById('setAccountConcurrent');
       if(accountConcurrentInput) accountConcurrentInput.value = accountConcurrent;
+      const cnEl = document.getElementById('setAccountConcurrentCn');
+      if(cnEl) cnEl.value = (typeof data.account_max_concurrent_cn === 'number') ? String(data.account_max_concurrent_cn) : '';
+      const intlEl = document.getElementById('setAccountConcurrentIntl');
+      if(intlEl) intlEl.value = (typeof data.account_max_concurrent_intl === 'number') ? String(data.account_max_concurrent_intl) : '';
+      const waitEl = document.getElementById('setAccountSlotWait');
+      if(waitEl) waitEl.value = (typeof data.account_slot_wait_seconds === 'number') ? String(data.account_slot_wait_seconds) : '2';
       const accountConcurrentState = document.getElementById('setAccountConcurrentState');
       if(accountConcurrentState){
-        accountConcurrentState.textContent = accountConcurrent > 0 ? '(' + accountConcurrent + ' 个 / 账号)' : '(不限)';
-        accountConcurrentState.style.color = accountConcurrent > 0 ? 'var(--accent2)' : 'var(--dim)';
+        const parts = [accountConcurrent > 0 ? ('全局 ' + accountConcurrent) : '全局不限'];
+        if(typeof data.account_max_concurrent_cn === 'number') parts.push('CN ' + data.account_max_concurrent_cn);
+        if(typeof data.account_max_concurrent_intl === 'number') parts.push('Intl ' + data.account_max_concurrent_intl);
+        accountConcurrentState.textContent = '(' + parts.join(' / ') + ')';
+        accountConcurrentState.style.color = (accountConcurrent > 0 || data.account_max_concurrent_cn != null || data.account_max_concurrent_intl != null) ? 'var(--accent2)' : 'var(--dim)';
       }
+      const rfEl = document.getElementById('setReasoningFallback');
+      if(rfEl) rfEl.checked = data.reasoning_fallback_to_content === true;
+      const gzEl = document.getElementById('setLargeBodyGzip');
+      if(gzEl) gzEl.checked = data.large_body_gzip_enabled !== false;
+      const mrEl = document.getElementById('setModelRecoveryEnabled');
+      if(mrEl) mrEl.checked = data.model_recovery_enabled !== false;
+      const fmEl = document.getElementById('setModelFallbackMap');
+      if(fmEl) fmEl.value = JSON.stringify(data.model_fallback_map || {}, null, 2);
+      const repoIn = document.getElementById('setUpdateRepoInput');
+      if(repoIn) repoIn.value = String(data.update_repository || '');
+      const buildBadge = document.getElementById('hdrBuildBadge');
+      if(buildBadge && data.version) buildBadge.textContent = 'v' + data.version;
+      const hdrRepoLink = document.getElementById('hdrRepoLink');
+      const nextRepoLink = document.getElementById('nextRepoLink');
+      const nextRepoLabel = document.getElementById('nextRepoLabel');
+      const repoName = String(data.update_repository || '').trim();
+      if(hdrRepoLink){
+        if(repoName){ hdrRepoLink.href = 'https://github.com/' + repoName; hdrRepoLink.style.display = ''; hdrRepoLink.title = '查看 ' + repoName; }
+        else { hdrRepoLink.style.display = 'none'; }
+      }
+      if(nextRepoLink){
+        if(repoName){ nextRepoLink.href = 'https://github.com/' + repoName; nextRepoLink.style.display = ''; if(nextRepoLabel) nextRepoLabel.textContent = repoName; }
+        else { nextRepoLink.style.display = 'none'; }
+      }
+      if(typeof loadWatchdogStatus === 'function') loadWatchdogStatus();
+      if(typeof loadModelRecoveryStatus === 'function') loadModelRecoveryStatus();
+      if(typeof loadAccountRisks === 'function') loadAccountRisks();
       const affinityStableKey = data.affinity_stable_key_enabled === true;
       const affinityStableKeyInput = document.getElementById('setAffinityStableKey');
       if(affinityStableKeyInput) affinityStableKeyInput.checked = affinityStableKey;
@@ -19499,19 +19669,305 @@ async function saveAffinityStableKey(btn){
    空值/小数/非数字就地拦下，不送上去换 400。 */
 async function saveAccountConcurrent(btn){
   const el = document.getElementById('setAccountConcurrent');
+  const cnEl = document.getElementById('setAccountConcurrentCn');
+  const intlEl = document.getElementById('setAccountConcurrentIntl');
+  const waitEl = document.getElementById('setAccountSlotWait');
   const raw = (el && el.value !== '') ? Number(el.value) : NaN;
   const value = Math.floor(raw);
-  if(!isFinite(value) || value < 0 || value > 10){
-    toast('请输入 0 到 10 的整数（0 = 不限）', 'bad');
+  if(!isFinite(value) || value < 0 || value > 50){
+    toast('全局上限请输入 0 到 50 的整数（0 = 不限）', 'bad');
+    return;
+  }
+  const body = { account_max_concurrent: value };
+  const parseOpt = (inputEl, label) => {
+    const s = inputEl ? String(inputEl.value || '').trim() : '';
+    if(!s) return null;
+    const n = Math.floor(Number(s));
+    if(!isFinite(n) || n < 0 || n > 50) throw new Error(label + ' 请输入 0~50 或留空继承');
+    return n;
+  };
+  let waitVal = 2.0;
+  try {
+    body.account_max_concurrent_cn = parseOpt(cnEl, 'CN');
+    body.account_max_concurrent_intl = parseOpt(intlEl, 'Intl/Global');
+    const ws = waitEl ? String(waitEl.value || '').trim() : '';
+    waitVal = ws ? Number(ws) : 2.0;
+    if(!isFinite(waitVal) || waitVal < 0 || waitVal > 30) throw new Error('等待时间请输入 0~30 秒');
+    body.account_slot_wait_seconds = waitVal;
+  } catch(e) {
+    toast(e.message, 'bad');
     return;
   }
   if(btn) btn.disabled = true;
   try {
-    await postJSON('/settings/save', {account_max_concurrent: value});
-    toast(value > 0 ? ('已保存：每个账号同时最多 ' + value + ' 个请求') : '已保存：账号并发不限', 'ok');
+    await postJSON('/settings/save', body);
+    toast('已保存分域并发上限与排队等待设置', 'ok');
     loadSettings();
   } catch(e) {
     toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function savePhase4CompatSettings(btn){
+  const rfEl = document.getElementById('setReasoningFallback');
+  const gzEl = document.getElementById('setLargeBodyGzip');
+  const mrEl = document.getElementById('setModelRecoveryEnabled');
+  const fmEl = document.getElementById('setModelFallbackMap');
+  let fbMap = {};
+  try {
+    const raw = fmEl ? String(fmEl.value || '').trim() : '';
+    fbMap = raw ? JSON.parse(raw) : {};
+    if(!fbMap || typeof fbMap !== 'object' || Array.isArray(fbMap)) throw new Error('必须是 JSON 对象');
+  } catch(e) {
+    toast('兜底模型映射 JSON 无效: ' + e.message, 'bad');
+    return;
+  }
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {
+      reasoning_fallback_to_content: !!(rfEl && rfEl.checked),
+      large_body_gzip_enabled: !!(gzEl && gzEl.checked),
+      model_recovery_enabled: !!(mrEl && mrEl.checked),
+      model_fallback_map: fbMap,
+    });
+    toast('已保存兼容与大请求策略', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function loadModelRecoveryStatus(){
+  const el = document.getElementById('setModelRecoveryState');
+  if(!el) return;
+  try {
+    const d = await getJSON('/models/recovery');
+    el.textContent = '待复查 ' + (d.suspect_count || 0) + ' 个 · 已恢复 ' + (d.recovered_count || 0) + ' 个';
+  } catch(e) {
+    el.textContent = '';
+  }
+}
+
+async function runModelRecoveryNow(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/models/recovery/run', {});
+    toast('已检查 ' + (d.checked || 0) + ' 个，恢复 ' + (d.recovered || 0) + ' 个', 'ok');
+    loadModelRecoveryStatus();
+  } catch(e) {
+    toast('复查失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveUpdateRepository(btn){
+  const el = document.getElementById('setUpdateRepoInput');
+  const value = el ? String(el.value || '').trim() : '';
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {update_repository: value});
+    toast(value ? ('已保存自有更新仓库: ' + value) : '已清空更新仓库并关闭远程检查', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function refreshOneCredits(uid, btn){
+  if(btn) btn.disabled = true;
+  try {
+    const res = await postJSON('/accounts/credits/refresh', {uid});
+    if(res && res.ok){
+      toast('积分已刷新', 'ok');
+      if(typeof loadAccounts === 'function') loadAccounts();
+    } else {
+      toast('刷新失败: ' + ((res && res.error) || '未知错误'), 'bad');
+    }
+  } catch(e) {
+    toast('刷新积分失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+let _dragAccountUid = '';
+function acctDragStart(ev){
+  const tr = ev.currentTarget;
+  _dragAccountUid = tr ? (tr.getAttribute('data-uid') || '') : '';
+  if(ev.dataTransfer && _dragAccountUid){
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', _dragAccountUid);
+  }
+}
+function acctDragOver(ev){
+  ev.preventDefault();
+  if(ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+}
+async function acctDrop(ev){
+  ev.preventDefault();
+  const targetTr = ev.currentTarget;
+  const targetUid = targetTr ? (targetTr.getAttribute('data-uid') || '') : '';
+  const srcUid = _dragAccountUid || (ev.dataTransfer ? ev.dataTransfer.getData('text/plain') : '');
+  _dragAccountUid = '';
+  if(!srcUid || !targetUid || srcUid === targetUid) return;
+  const tbody = targetTr.parentNode;
+  if(!tbody) return;
+  const rows = Array.from(tbody.querySelectorAll('tr[data-uid]'));
+  const uids = rows.map(r => r.getAttribute('data-uid')).filter(Boolean);
+  const fromIdx = uids.indexOf(srcUid);
+  const toIdx = uids.indexOf(targetUid);
+  if(fromIdx < 0 || toIdx < 0) return;
+  uids.splice(fromIdx, 1);
+  uids.splice(toIdx, 0, srcUid);
+  try {
+    await postJSON('/accounts/reorder', {uids});
+    toast('账号显示顺序已保存', 'ok');
+    if(typeof loadAccounts === 'function') loadAccounts();
+  } catch(e) {
+    toast('保存排序失败: ' + e.message, 'bad');
+  }
+}
+
+async function loadAccountRisks(){
+  const bar = document.getElementById('accountRiskBar');
+  const sum = document.getElementById('accountRiskSummary');
+  const listEl = document.getElementById('accountRiskList');
+  if(!bar || !sum || !listEl) return;
+  try {
+    const d = await getJSON('/accounts/risks');
+    const unacked = Number(d.unacked || 0);
+    const total = Number(d.total || 0);
+    if(total === 0){ bar.style.display = 'none'; return; }
+    bar.style.display = '';
+    sum.textContent = unacked > 0
+      ? ('未读 ' + unacked + ' 条（严重 ' + (d.critical || 0) + ' / 警告 ' + (d.warning || 0) + '）')
+      : ('全部已读（共 ' + total + ' 条历史）');
+    sum.style.color = (d.critical || 0) > 0 ? 'var(--bad)' : (unacked > 0 ? 'var(--warn)' : 'var(--dim)');
+    const evs = Array.isArray(d.events) ? d.events.slice(0, 30) : [];
+    listEl.innerHTML = evs.map(ev => {
+      const ts = ev.last_ts ? new Date(ev.last_ts * 1000).toLocaleString() : '';
+      const badge = ev.acked ? '<span class="badge mini">已读</span>' : (ev.severity === 'critical' ? '<span class="badge mini bad">严重</span>' : '<span class="badge mini warn">警告</span>');
+      return '<div style="padding:4px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px">'
+        + '<span>' + badge + ' <b>' + esc(ev.nickname || String(ev.uid || '').slice(0,8)) + '</b> ' + esc(ev.title)
+        + (ev.count > 1 ? ' ×' + ev.count : '') + ' <span style="color:var(--dim)">' + esc(ts) + '</span></span>'
+        + (ev.acked ? '' : '<button type="button" class="sec mini" onclick="ackAccountRisk(&quot;' + esc(ev.id) + '&quot;)">已读</button>')
+        + '</div>';
+    }).join('');
+  } catch(e) {}
+}
+function toggleRiskDetails(){
+  const el = document.getElementById('accountRiskList');
+  if(el) el.style.display = (el.style.display === 'none' || !el.style.display) ? 'block' : 'none';
+}
+async function ackAccountRisk(id){
+  try { await postJSON('/accounts/risks/ack', {id}); loadAccountRisks(); } catch(e) { toast('操作失败: ' + e.message, 'bad'); }
+}
+async function ackAllAccountRisks(){
+  try { await postJSON('/accounts/risks/ack', {}); loadAccountRisks(); } catch(e) { toast('操作失败: ' + e.message, 'bad'); }
+}
+async function clearAccountRisks(){
+  try { await postJSON('/accounts/risks/clear', {}); loadAccountRisks(); } catch(e) { toast('操作失败: ' + e.message, 'bad'); }
+}
+
+async function loadWatchdogStatus(){
+  const st = document.getElementById('wdStatusText');
+  if(!st) return;
+  try {
+    const d = await getJSON('/watchdog/status');
+    const c = d.config || {};
+    const setV = (id, v) => { const e = document.getElementById(id); if(e) e.value = v == null ? '' : String(v); };
+    const setC = (id, v) => { const e = document.getElementById(id); if(e) e.checked = !!v; };
+    setC('wdEnabled', c.enabled);
+    setV('wdInterval', c.interval_hours || 12);
+    setC('wdCheckComp', c.check_compensation !== false);
+    setV('wdTargets', (c.targets || []).join('\n'));
+    setC('wdLlmEnabled', c.llm && c.llm.enabled);
+    setV('wdLlmBase', c.llm && c.llm.base_url);
+    setV('wdLlmModel', c.llm && c.llm.model);
+    setV('wdLlmKey', c.llm && c.llm.has_api_key ? '***' : '');
+    setC('wdSmtpEnabled', c.smtp && c.smtp.enabled);
+    setV('wdSmtpHost', c.smtp && c.smtp.host);
+    setV('wdSmtpPort', (c.smtp && c.smtp.port) || 587);
+    setV('wdSmtpUser', c.smtp && c.smtp.username);
+    setV('wdSmtpPass', c.smtp && c.smtp.has_password ? '***' : '');
+    setV('wdSmtpTo', c.smtp && c.smtp.to_addr);
+    setC('wdBotEnabled', c.astrbot && c.astrbot.enabled);
+    setV('wdBotUrl', c.astrbot && c.astrbot.webhook_url);
+    setV('wdBotTarget', c.astrbot && c.astrbot.target_id);
+    setV('wdBotToken', c.astrbot && c.astrbot.has_token ? '***' : '');
+    const last = d.last_run_at ? new Date(d.last_run_at * 1000).toLocaleString() : '尚未运行';
+    const pend = Object.keys(d.pending || {}).length;
+    st.textContent = '上次检查: ' + last + ' · 基线数: ' + Object.keys(d.baselines || {}).length + ' · 待确认变更: ' + pend;
+  } catch(e) {
+    st.textContent = '';
+  }
+}
+
+async function saveWatchdogConfig(btn){
+  const gV = id => { const e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; };
+  const gC = id => { const e = document.getElementById(id); return !!(e && e.checked); };
+  const payload = {
+    enabled: gC('wdEnabled'),
+    interval_hours: Number(gV('wdInterval') || 12),
+    check_compensation: gC('wdCheckComp'),
+    targets: gV('wdTargets').split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+    llm: { enabled: gC('wdLlmEnabled'), base_url: gV('wdLlmBase'), model: gV('wdLlmModel'), api_key: gV('wdLlmKey') },
+    smtp: { enabled: gC('wdSmtpEnabled'), host: gV('wdSmtpHost'), port: Number(gV('wdSmtpPort') || 587), username: gV('wdSmtpUser'), password: gV('wdSmtpPass'), to_addr: gV('wdSmtpTo') },
+    astrbot: { enabled: gC('wdBotEnabled'), webhook_url: gV('wdBotUrl'), target_id: gV('wdBotTarget'), token: gV('wdBotToken') },
+  };
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/watchdog/config', payload);
+    toast('监控配置已保存', 'ok');
+    loadWatchdogStatus();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function runWatchdogNow(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/watchdog/run', {});
+    const r = (d && d.run) || {};
+    toast('检查完成：变更 ' + (r.changed_count || 0) + '，错误 ' + (r.error_count || 0), 'ok');
+    loadWatchdogStatus();
+  } catch(e) {
+    toast('检查失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function ackWatchdogBaselines(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/watchdog/ack', {});
+    toast('已确认 ' + ((d && d.acked) ? d.acked.length : 0) + ' 条基线', 'ok');
+    loadWatchdogStatus();
+  } catch(e) {
+    toast('确认失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function testWatchdogNotify(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/watchdog/test-notify', {});
+    toast('测试通知已触发: ' + JSON.stringify((d && d.notifications) || {}), 'ok');
+  } catch(e) {
+    toast('测试通知失败: ' + e.message, 'bad');
   } finally {
     if(btn) btn.disabled = false;
   }
@@ -24789,7 +25245,7 @@ function renderPerfFold(){
   const p = state.perf;
   if (!p){ return; }
   $('foldPerfBadge').textContent = `近 ${fmtCompact(p.sampled)} 个样本 · 成功率 ${fmtPct(p.success_rate_pct)}`;
-  const rows = [['首字延迟 TTFT', p.ttft_ms, v => fmtSec(v)], ['生成时长', p.generation_ms, v => fmtSec(v)],
+  const rows = [['首帧延迟 TTFB', p.ttfb_ms, v => fmtSec(v)], ['首字延迟 TTFT', p.ttft_ms, v => fmtSec(v)], ['生成时长', p.generation_ms, v => fmtSec(v)],
                 ['全程耗时', p.wall_ms, v => fmtSec(v)], ['生成速度', p.tokens_per_sec, v => v?.toFixed(1) + ' tok/s'],
                 ['缓存命中', p.cache_hit_pct, v => fmtPct(v)]];
   $('foldPerf').innerHTML = `<table class="dim"><thead><tr>

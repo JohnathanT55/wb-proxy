@@ -31,10 +31,20 @@ BILL_BASE = "https://www.codebuddy.cn"
 WEB_BASE = "https://www.workbuddy.cn"
 COMPENSATION_STATUS_PATH = "/billing/meter/compensation-status"
 COMPENSATION_CLAIM_PATH = "/billing/meter/claim-compensation"
-#: 本模块只跑国内版，桌面端 UA 与 wb_identity 同一来源，避免两处各写一份
-#: 版本号（国际版 5.8.4 对齐时就是这么漏掉一份的）。
+#: 本模块只跑国内版，桌面端 UA / 版本号动态跟随 wb_identity（避免两处各写一份
+#: 版本号或导入期冻结）。保留 DESKTOP_UA 模块属性仅作向后兼容，内部调用一律使用
+#: desktop_ua() / desktop_version()。
 DESKTOP_UA = wb_identity.DESKTOP_UA_CN
+
+
+def desktop_ua():
+    return wb_identity.desktop_ua("cn")
+
+
+def desktop_version():
+    return wb_identity.desktop_version("cn")
 WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+MINIPROGRAM_VERSION = "2.4.0"
 LIB_DOC_URL = "https://www.workbuddy.cn/space/d/o0KWYeynteVv06UnAZqIFm"
 _EXPERT_ID_RE = re.compile(r"^ex_[A-Za-z0-9]{6,64}$")
 
@@ -47,7 +57,7 @@ MP_REPORT_HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json",
     "X-Client-Product": "workbuddy-mp",
-    "X-Client-Version": "2.4.0",
+    "X-Client-Version": MINIPROGRAM_VERSION,
     "X-Client-Platform": "mp-weixin",
     "X-Platform": "wechatmp",
 }
@@ -552,8 +562,8 @@ def build_desktop_chat_events(account, idx=0, model_id="fast-model", model_name=
 def mp_base(uid, nick):
     now = int(time.time() * 1000)
     return {
-        "timestamp": now, "ideType": "WorkBuddy_MP", "ideVersion": "2.4.0",
-        "extName": "workbuddy-mp", "extVersion": "2.4.0", "product": "SaaS",
+        "timestamp": now, "ideType": "WorkBuddy_MP", "ideVersion": MINIPROGRAM_VERSION,
+        "extName": "workbuddy-mp", "extVersion": MINIPROGRAM_VERSION, "product": "SaaS",
         "ideName": "wx_app_cloud", "platform": "mini_program", "source": "mini_program",
         "os": "android", "osVersion": "14", "arch": "arm64",
         "machineId": f"mp-{uid[:16] if uid else 'guest'}", "timezone": "Asia/Shanghai",
@@ -606,8 +616,9 @@ def _report_desktop_events(account, events, base=None):
     """
     envelope = wb_fingerprint.get_desktop_fingerprint(
         account.uid, getattr(account, "nickname", ""))
-    envelope["ideVersion"] = wb_identity.DESKTOP_VERSION_CN
-    envelope["extVersion"] = wb_identity.DESKTOP_VERSION_CN
+    ver = desktop_version()
+    envelope["ideVersion"] = ver
+    envelope["extVersion"] = ver
     arr = []
     for event in events:
         item = dict(envelope)
@@ -617,7 +628,7 @@ def _report_desktop_events(account, events, base=None):
     headers.update({
         "Content-Type": "application/json;charset=UTF-8",
         "Accept": "application/json, text/plain, */*",
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": desktop_ua(),
         "X-Domain": "copilot.tencent.com",
         "X-Product": "SaaS",
         "X-Request-ID": wb_fingerprint.generate_request_id(account.uid),
@@ -675,15 +686,15 @@ def build_event(account, kind, idx=0, expert=None):
                 "mode": "CLOUD", "id": ex_id, "name": name, "expertTitle": name,
                 "type": "02-Engineering", "expertType": etype, "source": "builtin",
                 "version": "1.0.2", "cost": 0, "characterCount": 12, "conversationId": cid,
-                "requestId": rid, "messageId": rid, "requestModelId": "deepseek-v4-flash",
-                "requestModelName": "DeepSeek V4 Flash", "userId": uid}
+                "requestId": rid, "messageId": rid, "requestModelId": "deepseek-v4.1-flash",
+                "requestModelName": "DeepSeek V4.1 Flash", "userId": uid}
     if kind == "skill":
         return {"eventCode": "skill_info", "timestamp": now, "reportDelay": 0,
                 "skillId": "skill_2096525080079265792", "name": "pptx", "userId": uid}
     if kind == "automation":
         return {"eventCode": "automated_task_create_suc", "timestamp": now, "reportDelay": 0,
                 "name": "每周工作整理", "type": "cron", "source": "manually",
-                "modelId": "deepseek-v4-flash", "modelIsThinking": False,
+                "modelId": "deepseek-v4.1-flash", "modelIsThinking": False,
                 "conversationId": cid, "requestId": rid,
                 "schedule": {"type": "recurring", "rrule": "FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0"},
                 "prompt": "每周五自动整理本周工作", "userId": uid}
@@ -711,8 +722,8 @@ def build_event(account, kind, idx=0, expert=None):
                 "vipLevel": "free", "series": "craft", "type": "unknown",
                 "name": "和平精英激战金秋", "userId": uid}
     if kind in ("chat", "glmchat", "cat"):
-        m_id = "glm-5.2" if kind in ("glmchat", "cat") else "deepseek-v4-flash"
-        m_nm = "GLM-5.2" if kind in ("glmchat", "cat") else "DeepSeek V4 Flash"
+        m_id = "glm-5.3" if kind in ("glmchat", "cat") else "deepseek-v4.1-flash"
+        m_nm = "GLM-5.3" if kind in ("glmchat", "cat") else "DeepSeek V4.1 Flash"
         mode = "night" if kind == "cat" else "craft"
         return {"eventCode": "chat_request_send", "timestamp": now, "reportDelay": 0,
                 "mode": mode, "conversationId": cid, "requestId": rid,
@@ -951,7 +962,7 @@ def _create_skill_share_channel(account, skill):
     headers.update({
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": desktop_ua(),
         "X-User-Id": account.uid,
         "X-Domain": "copilot.tencent.com",
     })
@@ -1395,7 +1406,7 @@ def run_miniprogram_tasks(account, gap=1.0, claim=True):
                 events.append({
                     "eventCode": "expert_actual_use", "id": "WorkspaceBuilder", "name": "WorkspaceBuilder",
                     "expertTitle": "工作台搭建师", "type": "send_message", "characterCount": 12,
-                    "expertType": "agent", "extVersion": "2.2.8",
+                    "expertType": "agent", "extVersion": desktop_version(),
                 })
             elif code == "Sequential_Tasks_4":
                 events.append({
@@ -1414,7 +1425,7 @@ def run_miniprogram_tasks(account, gap=1.0, claim=True):
                     "parentConversationId": cid, "conversationId": cid,
                     "messageId": f"msg-{now}-{i}", "agentName": "mp", "agentType": "main",
                     "codebuddy.session_id": cid, "codebuddy.conversation_request_id": rid,
-                    "requestModelId": "glm-5.2", "requestModelName": "GLM-5.2",
+                    "requestModelId": "glm-5.3", "requestModelName": "GLM-5.3",
                 })
 
         if events:
@@ -1929,7 +1940,7 @@ def run_growth_tasks(account, gap=1.0, claim=True):
 
 
 def run_night_growth(account):
-    """夜猫子任务 (black_cat): 每日 23:00-08:00 上报 1 次 GLM-5.2 夜间对话事件,
+    """夜猫子任务 (black_cat): 每日 23:00-08:00 上报 1 次 GLM-5.3 夜间对话事件,
     每天计 1 次、累计 3 天后可领奖。白天调用会诚实跳过。"""
     if account.realm != "cn":
         return {"ok": False, "msg": "国际版不适用国内成长任务中心", "logs": [], "earned_credit": 0}
@@ -1963,7 +1974,7 @@ def run_night_growth(account):
         return {"ok": res.get("ok", False), "earned_credit": cr, "logs": logs}
     ev = build_event(account, "cat", idx=0)
     ok = report_events(account, [ev])
-    logs.append(f"[{name}] 上报夜间 GLM-5.2 对话事件: {'成功' if ok else '失败'} (进度 {cur}/{tgt})")
+    logs.append(f"[{name}] 上报夜间 GLM-5.3 对话事件: {'成功' if ok else '失败'} (进度 {cur}/{tgt})")
     fresh = None
     for _ in range(4):
         time.sleep(4)

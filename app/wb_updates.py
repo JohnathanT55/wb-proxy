@@ -30,23 +30,43 @@ import urllib.request
 
 import wb_settings
 
-# 默认仍指向官方仓库。自建 fork 的 systemd 服务可通过 WB_UPDATE_REPO 指定
-# 自己的 Release 源；该值只允许 owner/repo 形状，避免把更新请求导向任意主机。
-DEFAULT_REPOSITORY = "example/wb-proxy"
+# 默认不预置已删除的第三方上游仓库；自建维护可通过设置页 update_repository 或
+# WB_UPDATE_REPO 指定自有 GitHub Release 源（仅允许 owner/repo 形状）。
+DEFAULT_REPOSITORY = ""
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 
 
-def configured_repository():
-    value = str(os.environ.get("WB_UPDATE_REPO") or DEFAULT_REPOSITORY).strip()
-    return value if REPOSITORY_RE.fullmatch(value) else DEFAULT_REPOSITORY
+def normalize_repository(value):
+    text = str(value or "").strip()
+    if text.startswith("https://github.com/"):
+        text = text[len("https://github.com/"):].strip("/")
+    elif text.startswith("http://github.com/"):
+        text = text[len("http://github.com/"):].strip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text if REPOSITORY_RE.fullmatch(text) else ""
+
+
+def configured_repository(settings_dir=None):
+    if settings_dir:
+        getter = getattr(wb_settings, "update_repository", None)
+        if callable(getter):
+            try:
+                repo = normalize_repository(getter(settings_dir))
+                if repo:
+                    return repo
+            except Exception:
+                pass
+    env_repo = normalize_repository(os.environ.get("WB_UPDATE_REPO") or DEFAULT_REPOSITORY)
+    return env_repo
 
 
 REPOSITORY = configured_repository()
 # 主路径走 Releases API；页面结构变化不应让更新检查失效。
-RELEASES_URL = "https://api.github.com/repos/%s/releases" % REPOSITORY
+RELEASES_URL = ("https://api.github.com/repos/%s/releases" % REPOSITORY) if REPOSITORY else ""
 # 回退路径：网页端点的 302 Location 末尾就是最新稳定版 tag。它按网页计流量，
 # 不受 API 那 60 次/小时/出口 IP 的匿名配额限制，也不需要凭据。
-LATEST_RELEASE_URL = "https://github.com/%s/releases/latest" % REPOSITORY
+LATEST_RELEASE_URL = ("https://github.com/%s/releases/latest" % REPOSITORY) if REPOSITORY else ""
 TAG_RE = re.compile(r"/releases/tag/([^/?#]+)")
 # 可选凭据：认证请求的配额是 5000 次/小时。只从环境变量读，绝不落盘
 # （模块头第 3 条）。
@@ -74,13 +94,15 @@ FIRST_DELAY_SECONDS = 30
 # 后台线程醒来的间隔。真正的节流靠 due() 判断，这里只决定「多久看一眼」。
 POLL_SECONDS = 300
 
-# 只认 vX.Y.Z 这种能排序的稳定版本号。带后缀的（-rc1）、日期 tag、移动分支名
-# 一律跳过：猜一个顺序比不报更糟。
-VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+# 只认 vX.Y.Z（及自建构建后缀 -local / -local.<sha>）这种能排序的稳定版本号。
+# 带预发布后缀的（-rc1/-alpha/-beta）、日期 tag、移动分支名一律跳过。
+VERSION_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-local(?:\.[0-9A-Za-z._-]+)?)?$"
+)
 
 
 def parse_version(text):
-    """vX.Y.Z / X.Y.Z -> (major, minor, patch)；其它一律 None。"""
+    """vX.Y.Z / X.Y.Z(-local.<sha>) -> (major, minor, patch)；其它一律 None。"""
     match = VERSION_RE.match(str(text or "").strip())
     if not match:
         return None
@@ -176,7 +198,7 @@ def _open(request, timeout, proxy=""):
     return _opener(proxy).open(request, timeout=timeout)
 
 
-def fetch_releases(url=RELEASES_URL, timeout=REQUEST_TIMEOUT, proxy=""):
+def fetch_releases(url=None, timeout=REQUEST_TIMEOUT, proxy="", repo=None):
     """releases 文档的原始 JSON 文本；任何失败都抛异常给调用方。
 
     API 那一跳走的是**匿名**配额：60 次/小时/出口 IP。国内用户普遍从共享代理
@@ -184,11 +206,23 @@ def fetch_releases(url=RELEASES_URL, timeout=REQUEST_TIMEOUT, proxy=""):
     API 那一跳只要没成——403 也好、连接被掐也好——就退回网页端点，把同一条结论
     拿回来；那边也失败才抛异常，抛的是 API 的原因，它才是主路径。
     """
+    target_repo = normalize_repository(repo) if repo is not None else configured_repository()
+    releases_url = str(url or "").strip()
+    if not releases_url:
+        if not target_repo:
+            raise ValueError("update repository is not configured")
+        releases_url = "https://api.github.com/repos/%s/releases" % target_repo
+    elif not target_repo:
+        match = re.match(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases", releases_url)
+        if match:
+            target_repo = normalize_repository(match.group(1))
+    latest_url = ("https://github.com/%s/releases/latest" % target_repo) if target_repo else None
     try:
-        return _fetch_api(url, timeout, proxy=proxy)
+        return _fetch_api(releases_url, timeout, proxy=proxy)
     except Exception as api_error:
         try:
-            return json.dumps([fetch_latest_release(timeout, proxy=proxy)])
+            return json.dumps([fetch_latest_release(
+                timeout, proxy=proxy, repo=target_repo or None, url=latest_url)])
         except Exception:
             raise api_error
 
@@ -206,14 +240,20 @@ def _fetch_api(url, timeout, proxy=""):
         return response.read(MAX_BODY).decode("utf-8", "replace")
 
 
-def fetch_latest_release(timeout=REQUEST_TIMEOUT, proxy=""):
+def fetch_latest_release(timeout=REQUEST_TIMEOUT, proxy="", repo=None, url=None):
     """网页端点上的最新稳定版，返回一条 releases 条目。
 
     releases/latest 会 302 到 /releases/tag/<tag>；urlopen 跟完重定向后
     geturl() 就是那条最终地址，tag 直接从 URL 里取——不解析 HTML，页面改版也
     不会让检查失效。发布日期这一跳给不出来，留空。
     """
-    request = urllib.request.Request(LATEST_RELEASE_URL,
+    latest_url = str(url or "").strip()
+    if not latest_url:
+        target_repo = normalize_repository(repo) if repo is not None else configured_repository()
+        if not target_repo:
+            raise ValueError("update repository is not configured")
+        latest_url = "https://github.com/%s/releases/latest" % target_repo
+    request = urllib.request.Request(latest_url,
                                      headers={"User-Agent": USER_AGENT})
     with _open(request, timeout, proxy) as response:
         final = response.geturl()
@@ -334,8 +374,11 @@ class UpdateChecker(threading.Thread):
     def status(self):
         picked = self._latest or {}
         latest = picked.get("version") or ""
+        repo = configured_repository(self.settings_dir)
         return {
             "current_version": self.current_version,
+            "repository": repo,
+            "configured": bool(repo),
             "latest_version": latest or None,
             "latest_tag": picked.get("tag") or "",
             "update_available": is_newer(latest, self.current_version),
@@ -368,6 +411,9 @@ class UpdateChecker(threading.Thread):
         同步执行，耗时由 fetcher 的超时封顶；它不持有任何请求路径要等的锁。
         """
         status = self.status()
+        if not status.get("configured"):
+            status["skipped"] = "unconfigured"
+            return status
         if not manual:
             if not self.enabled():
                 status["skipped"] = "disabled"
@@ -393,11 +439,15 @@ class UpdateChecker(threading.Thread):
         return self.status()
 
     def _run_check(self):
+        repo = configured_repository(self.settings_dir)
+        if not repo:
+            return
+        releases_url = "https://api.github.com/repos/%s/releases" % repo
         self._last_attempt = time.time()
         self._last_error = ""
         try:
             if self._fetch is not None:
-                document = json.loads(self._fetch(RELEASES_URL, REQUEST_TIMEOUT))
+                document = json.loads(self._fetch(releases_url, REQUEST_TIMEOUT))
             else:
                 proxy = ""
                 try:
@@ -411,7 +461,7 @@ class UpdateChecker(threading.Thread):
                 except Exception:
                     proxy = ""
                 document = json.loads(fetch_releases(
-                    RELEASES_URL, REQUEST_TIMEOUT, proxy=proxy))
+                    releases_url, REQUEST_TIMEOUT, proxy=proxy, repo=repo))
             if not isinstance(document, list):
                 raise ValueError("releases document is not a list")
             picked = pick_latest(document, self.current_version)

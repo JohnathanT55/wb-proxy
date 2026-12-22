@@ -588,6 +588,8 @@ class Scheduler:
         codearts_keepalive_count = self._run_codearts_keepalive(run_keepalive)
         if not daily_chat_only:
             self._maybe_rotate_usage_log()
+            self._maybe_run_model_recovery()
+            self._maybe_run_watchdog()
         self.log(f"巡检完成：Token保活 {refreshed_count} 个，国内签到 {checkin_count} 个，活动补偿 {comp_count} 个，CodeArts 签到 {codearts_checkin_count} 个，CodeArts 保活 {codearts_keepalive_count} 个，活跃上报 {report_count} 个，猫猫日常 {travel_count} 个，国际活跃 {daily_chat_count} 个")
 
     def _codearts_keepalive_pending(self, run_keepalive):
@@ -761,6 +763,50 @@ class Scheduler:
             elif res.get("cleaned"):
                 self.log(f"用量归档清理: 删除过期归档 {res.get('cleaned')} 个")
         return res
+
+    def _maybe_run_model_recovery(self):
+        directory = getattr(self.pool, "dir", "") or ""
+        try:
+            if directory and not wb_settings.model_recovery_enabled(directory):
+                return None
+            import wb_model_recovery
+            proxy_mod = _proxy_module()
+            probe_fn = getattr(proxy_mod, "probe_model_recovery", None)
+            if not callable(probe_fn):
+                return None
+            res = wb_model_recovery.run_recovery_sweep(
+                self.pool, probe_fn, max_probes=2, accounts_dir=directory)
+            if res.get("checked"):
+                self.log(
+                    f"11102 模型自愈检查: 探测 {res.get('checked')} 个, 恢复 {res.get('recovered')} 个"
+                )
+            return res
+        except Exception as exc:
+            self.log(f"11102 模型自愈检查异常: {exc}")
+            return None
+
+    def _maybe_run_watchdog(self):
+        directory = getattr(self.pool, "dir", "") or ""
+        if not directory:
+            return None
+        try:
+            cfg = wb_settings.watchdog_config(directory)
+            if not cfg.get("enabled"):
+                return None
+            import wb_watchdog
+            state = wb_watchdog.load_state(directory)
+            last_at = float(state.get("last_run_at") or 0.0)
+            interval = max(1, int(cfg.get("interval_hours") or 12)) * 3600.0
+            if last_at > 0 and (time.time() - last_at) < interval:
+                return None
+            res = wb_watchdog.run_check(directory, cfg, pool=self.pool)
+            self.log(
+                f"上游改版监控检查完成: 变更 {res.get('changed_count', 0)} 项, 错误 {res.get('error_count', 0)} 项"
+            )
+            return res
+        except Exception as exc:
+            self.log(f"上游改版监控检查异常: {exc}")
+            return None
 
     def _daily_activity_on(self):
         """Read the daily-activity master switch; anything unreadable keeps it on."""

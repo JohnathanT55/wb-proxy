@@ -1087,7 +1087,12 @@ class Account(object):
             self.tasks_enabled = bool(data["tasksEnabled"])
         else:
             self.tasks_enabled = bool(self.enabled)
-        self.last_used_at = 0.0
+        self.last_used_at = normalize_epoch(data.get("lastUsedAt"))
+        raw_order = data.get("sortOrder")
+        if isinstance(raw_order, int) and not isinstance(raw_order, bool) and raw_order >= 0:
+            self.sort_order = raw_order
+        else:
+            self.sort_order = None
         # 手动调度权重（面板按账号设置，1 = 不干预）。随凭证档持久化：这是
         # 用户的明确分派意图，不该在重启后悄悄回到默认。非法值一律回落 1，
         # 坏数据不至于让账号加载失败。
@@ -1360,6 +1365,8 @@ class Account(object):
             "lastDailyChat": self.last_daily_chat,
             "lastActivityReport": self.last_activity_report,
             "lastRefreshAt": self.last_refresh_at,
+            "lastUsedAt": self.last_used_at,
+            "sortOrder": self.sort_order,
             # 持久化：6004 的恢复时间是上游给的事实，重启后仍然成立（见 __init__）。
             "modelCaps": {mid: dict(entry) for mid, entry in self.model_caps.items()},
         }
@@ -1413,6 +1420,12 @@ class Account(object):
         is_token_expired = bool(getattr(self, "token_expired", False) or (exp and exp <= now) or not self.access_token)
         last_error, deadline, models, last_error_detail = \
             self._throttle_snapshot(now)
+        ref_activity_ts = float(getattr(self, "last_used_at", 0.0) or 0.0) or float(getattr(self, "added_at", 0.0) or 0.0)
+        if ref_activity_ts > 0 and now >= ref_activity_ts:
+            inactive_days = int((now - ref_activity_ts) // 86400)
+        else:
+            inactive_days = None
+        inactive_warning = bool(self.enabled and inactive_days is not None and inactive_days >= 7)
         return {
             "uid": self.uid,
             "nickname": self.nickname or (self.uid[:8] if self.uid else "?"),
@@ -1484,6 +1497,10 @@ class Account(object):
             "lastDailyChat": self.last_daily_chat,
             "lastActivityReport": self.last_activity_report,
             "lastRefreshAt": self.last_refresh_at,
+            "lastUsedAt": float(getattr(self, "last_used_at", 0.0) or 0.0),
+            "inactiveDays": inactive_days,
+            "inactiveWarning": inactive_warning,
+            "sortOrder": self.sort_order,
             "canCheckin": self.realm == "cn" and not self.uses_enterprise_billing(),
             "canDailyChat": self.realm == "intl",
             "canReportActivity": (self.realm in ("cn", "intl")
@@ -2167,9 +2184,9 @@ class Account(object):
                     # 与 chat / billing 两条路口径一致：静态 Key 两个鉴权头都发。
                     headers["X-API-Key"] = self.access_token
                 # 国内版才发设备 token（国际版客户端本来就没有这个头，见 #448）；
-                # CLI 身份全包没有设备 token 逻辑。
+                # CLI 身份全包没有设备 token 逻辑（以实际出站 product 为准，兼容 media_identity="cli"）。
                 device_token = (self._device_token()
-                                if self.realm == "cn" and not self.is_cli_identity()
+                                if self.realm == "cn" and product != wb_identity.PRODUCT_CLI
                                 else "")
                 if device_token:
                     headers["X-Device-Token"] = device_token
@@ -2317,6 +2334,18 @@ class Account(object):
         with self._refresh_lock:
             return self._refresh_locked()
 
+    def _record_risk_event(self, kind, severity, title, detail=""):
+        accounts_dir = getattr(self, "accounts_dir", "") or (os.path.dirname(self.path) if self.path else "")
+        if not accounts_dir:
+            return
+        try:
+            import wb_account_risk
+            wb_account_risk.record_event(
+                accounts_dir, self.uid, self.realm, kind, severity, title,
+                detail=detail, nickname=getattr(self, "nickname", "") or "")
+        except Exception:
+            pass
+
     def _refresh_locked(self):
         if self.is_api_key:
             # 静态 Key 无法 refresh（refresh 端点只认 OAuth 设备流）。返回
@@ -2326,6 +2355,7 @@ class Account(object):
         if not self.refresh_token:
             self.token_expired = True
             self._set_last_error("no refresh token; sign in again")
+            self._record_risk_event("token_expired", "critical", "缺少 Refresh Token，需重新登录")
             return False
         cfg = get_realm_config(self.realm)
         url = cfg["chat_upstream"] + REFRESH_PATH
@@ -2351,9 +2381,10 @@ class Account(object):
                                 proxy=self.proxy)
         except Exception as exc:
             err_msg = str(exc)
-            if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
+            if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg or "12153" in err_msg or "invalid_grant" in err_msg.lower():
                 self.token_expired = True
                 self._set_last_error("登录已过期 (HTTP 401, rt=%s)，请重新登录" % rt_fp)
+                self._record_risk_event("refresh_401", "critical", "Token 刷新失效，需重新扫码登录", detail="rt=%s %s" % (rt_fp, err_msg[:200]))
             else:
                 self._set_last_error("refresh failed (rt=%s): %s" % (rt_fp, exc))
             return False
@@ -2363,6 +2394,7 @@ class Account(object):
         if not token:
             self.token_expired = True
             self._set_last_error("refresh returned no token (rt=%s, %s)" % (rt_fp, payload.get("msg")))
+            self._record_risk_event("refresh_empty", "critical", "Token 刷新未返回凭证，需重新登录", detail="rt=%s %s" % (rt_fp, payload.get("msg") or ""))
             return False
         self.access_token = token
         self.refresh_token = data.get("refreshToken") or self.refresh_token
@@ -3398,6 +3430,7 @@ class Account(object):
                             if isinstance(self.credits, dict):
                                 self.credits["need_relogin"] = True
                             self._set_last_error("登录已过期，请重新登录")
+                            self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                         return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
                 else:
                     self._credits_401_streak += 1
@@ -3406,6 +3439,7 @@ class Account(object):
                         if isinstance(self.credits, dict):
                             self.credits["need_relogin"] = True
                         self._set_last_error("登录已过期，请重新登录")
+                        self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                     return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
             else:
                 raise
@@ -3513,19 +3547,7 @@ class Account(object):
 
         packages.sort(key=_pkg_sort_key)
 
-        # 查找最早到期的有效包（有剩余积分且未过期）
-        active_pkgs = [p for p in packages if p.get("remain", 0) > 0 and not p.get("is_expired") and p.get("days_left") is not None]
-        active_pkgs.sort(key=lambda p: p["days_left"])
-        earliest_expiring = None
-        if active_pkgs:
-            ep = active_pkgs[0]
-            earliest_expiring = {
-                "name": ep["name"],
-                "package_code": ep.get("package_code", ""),
-                "remain": ep["remain"],
-                "cycle_end_time": ep["cycle_end_time"],
-                "days_left": ep["days_left"],
-            }
+        earliest_expiring, expiring_today = _summarize_expiring_packages(packages)
 
         self.credits = {
             "remain": tot_remain,
@@ -3536,6 +3558,7 @@ class Account(object):
             "is_paid_user": paid_flag,
             "checkin": checkin_info,
             "earliest_expiring": earliest_expiring,
+            "expiring_today": expiring_today,
             "packages": packages,
             "updated_at": time.time(),
             "updated_iso": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -3575,6 +3598,7 @@ class Account(object):
                             if isinstance(self.credits, dict):
                                 self.credits["need_relogin"] = True
                             self._set_last_error("登录已过期，请重新登录")
+                            self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                         return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
                 else:
                     self._credits_401_streak += 1
@@ -3583,6 +3607,7 @@ class Account(object):
                         if isinstance(self.credits, dict):
                             self.credits["need_relogin"] = True
                         self._set_last_error("登录已过期，请重新登录")
+                        self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                     return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
             return {"ok": False, "error": err_str}
         self._credits_401_streak = 0
@@ -3609,18 +3634,7 @@ class Account(object):
 
         packages.sort(key=_pkg_sort_key)
 
-        active_pkgs = [p for p in packages if p.get("remain", 0) > 0 and not p.get("is_expired") and p.get("days_left") is not None]
-        active_pkgs.sort(key=lambda p: p["days_left"])
-        earliest_expiring = None
-        if active_pkgs:
-            ep = active_pkgs[0]
-            earliest_expiring = {
-                "name": ep["name"],
-                "package_code": ep.get("package_code", ""),
-                "remain": ep["remain"],
-                "cycle_end_time": ep["cycle_end_time"],
-                "days_left": ep["days_left"],
-            }
+        earliest_expiring, expiring_today = _summarize_expiring_packages(packages)
 
         self.credits = {
             "remain": tot_remain,
@@ -3633,6 +3647,7 @@ class Account(object):
             "is_paid_user": bool(self.tier_paid()),
             "checkin": getattr(self, "credits", {}).get("checkin") if isinstance(getattr(self, "credits", None), dict) else None,
             "earliest_expiring": earliest_expiring,
+            "expiring_today": expiring_today,
             "packages": packages,
             "updated_at": time.time(),
             "updated_iso": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -3946,6 +3961,7 @@ class Account(object):
             if not self.banned_at:
                 self.banned_at = time.time()
             self.restricted_until = 0.0
+        self._record_risk_event("account_banned", "critical", "上游封禁/限制账号 (403/11140)", detail=str(detail or "")[:300])
         return 0.0
 
     def note_balance_cooled(self, message="insufficient credits"):
@@ -4032,6 +4048,7 @@ class Account(object):
             if self.fails >= BREAKER_THRESHOLD:
                 wait = breaker_backoff(self.fails)
                 self.breaker_until = max(self.breaker_until, time.time() + wait)
+                self._record_risk_event("breaker_tripped", "warning", "连续失败触发账号熔断 (%ds)" % int(wait), detail=str(message or "")[:200])
         return self.breaker_until
 
     def _decay_strikes(self):
@@ -4059,6 +4076,7 @@ class Account(object):
             if self.fails >= BREAKER_THRESHOLD:
                 wait = breaker_backoff(self.fails)
                 self.breaker_until = max(self.breaker_until, now + wait)
+                self._record_risk_event("breaker_tripped", "warning", "连续失败触发账号熔断 (%ds)" % int(wait), detail=str(message or "")[:200])
         return self.degrade_until
 
     def note_success(self, model=None):
@@ -4538,7 +4556,82 @@ NON_ACCOUNT_FILES = ("settings.json", "active_realm.json")
 # 都被当成「损坏的账号」解析并打一条 error 日志（settings.json 是面板设置，
 # active_realm.json 是区域开关，model_windows.json 是额度窗口记录，
 # quota_scan.json 是主动额度查询记录）。
-NON_ACCOUNT_FILES = ("settings.json", "active_realm.json", "model_windows.json", "quota_scan.json")
+def _pkg_date_key(pkg):
+    raw = str(pkg.get("cycle_end_time") or pkg.get("expire_time") or "").strip()
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    return ""
+
+
+def _summarize_expiring_packages(packages):
+    """Build ``(earliest_expiring, expiring_today)`` with same-day multi-package merge (#434)."""
+    active_pkgs = [
+        p for p in (packages or [])
+        if float(p.get("remain") or 0) > 0 and not p.get("is_expired") and p.get("days_left") is not None
+    ]
+    active_pkgs.sort(key=lambda p: (int(p["days_left"]), _pkg_date_key(p), -float(p.get("remain") or 0)))
+
+    today_key = time.strftime("%Y-%m-%d")
+    today_pkgs = [
+        p for p in active_pkgs
+        if int(p["days_left"]) == 0 or _pkg_date_key(p) == today_key
+    ]
+    expiring_today = None
+    if today_pkgs:
+        expiring_today = {
+            "date": today_key,
+            "remain": round(sum(float(p.get("remain") or 0) for p in today_pkgs), 2),
+            "count": len(today_pkgs),
+            "packages": [
+                {
+                    "name": p.get("name", ""),
+                    "package_code": p.get("package_code", ""),
+                    "remain": p.get("remain", 0),
+                    "cycle_end_time": p.get("cycle_end_time", ""),
+                }
+                for p in today_pkgs
+            ],
+        }
+
+    earliest_expiring = None
+    if active_pkgs:
+        ep = active_pkgs[0]
+        ep_date = _pkg_date_key(ep)
+        ep_days = int(ep["days_left"])
+        same_day = [
+            p for p in active_pkgs
+            if (ep_date and _pkg_date_key(p) == ep_date) or (not ep_date and int(p["days_left"]) == ep_days)
+        ]
+        earliest_expiring = {
+            "name": ep["name"],
+            "package_code": ep.get("package_code", ""),
+            "remain": ep["remain"],
+            "cycle_end_time": ep["cycle_end_time"],
+            "days_left": ep["days_left"],
+            "same_day_remain": round(sum(float(p.get("remain") or 0) for p in same_day), 2),
+            "same_day_count": len(same_day),
+            "packages": [
+                {
+                    "name": p.get("name", ""),
+                    "package_code": p.get("package_code", ""),
+                    "remain": p.get("remain", 0),
+                    "cycle_end_time": p.get("cycle_end_time", ""),
+                }
+                for p in same_day
+            ],
+        }
+    return earliest_expiring, expiring_today
+
+
+NON_ACCOUNT_FILES = (
+    "settings.json",
+    "active_realm.json",
+    "model_windows.json",
+    "quota_scan.json",
+    "model_recovery.json",
+    "watchdog_state.json",
+    "account_risk_events.json",
+)
 
 
 def _realm_matches(account_realm, realm):
@@ -4627,6 +4720,7 @@ class AccountPool(object):
                     continue
                 if account.uid:
                     self.accounts.append(account)
+            self._sort_accounts_for_display()
             self.apply_reserve_credits()
             self.apply_expiring_window()
             self.apply_fairness_settings()
@@ -4907,6 +5001,39 @@ class AccountPool(object):
             return None
         account.save(self.dir)
         return account.public()
+
+    def _sort_accounts_for_display(self):
+        indexed = list(enumerate(self.accounts))
+        indexed.sort(key=lambda pair: (
+            0 if isinstance(getattr(pair[1], "sort_order", None), int) else 1,
+            getattr(pair[1], "sort_order", 0) if isinstance(getattr(pair[1], "sort_order", None), int) else pair[0],
+            pair[0],
+        ))
+        self.accounts = [acc for _, acc in indexed]
+
+    def reorder(self, uids):
+        """Persist custom display order for accounts without affecting scheduling."""
+        if not isinstance(uids, (list, tuple)):
+            return []
+        with self._lock:
+            by_uid = {a.uid: a for a in self.accounts}
+            ordered = []
+            seen = set()
+            for raw_uid in uids:
+                u = str(raw_uid or "").strip()
+                if u and u in by_uid and u not in seen:
+                    seen.add(u)
+                    ordered.append(by_uid[u])
+            for acc in self.accounts:
+                if acc.uid not in seen:
+                    ordered.append(acc)
+            for idx, acc in enumerate(ordered):
+                if acc.sort_order != idx:
+                    acc.sort_order = idx
+                    if self.dir:
+                        acc.save(self.dir)
+            self.accounts = ordered
+            return [a.uid for a in self.accounts]
 
     def set_note(self, uid, note):
         """设置账号备注（面板标记「批量」/「自用」等），落盘并回公共视图。

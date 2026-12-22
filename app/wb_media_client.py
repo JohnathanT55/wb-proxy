@@ -43,6 +43,7 @@ import urllib.parse
 import urllib.request
 
 import wb_accounts
+import wb_identity
 import wb_media
 
 #: 生图 / 改图单次请求上限。实测单张 12.9–38.7 秒，留足余量。
@@ -143,11 +144,15 @@ def _post(account, path, body, timeout, phase):
             "UPSTREAM", "上游返回的不是 JSON：%s" % raw[:200].decode("utf-8", "replace"))
 
 
-def _get_json(account, path, timeout):
+def _get_json(account, path, timeout, media_identity=None):
     """读一次 JSON GET（目录）。只用于冷启动兜底，正常路径走内存缓存。"""
     url = account.chat_base_url() + path
-    request = urllib.request.Request(
-        url, method="GET", headers=account.headers(purpose="media", media_identity=_IDENTITY))
+    identity = media_identity if media_identity is not None else _IDENTITY
+    headers = account.headers(purpose="media", media_identity=identity)
+    if path == CONFIG_PATH and media_identity is None:
+        # /v3/config enforces a 3-segment desktop CLI UA gate (#502).
+        headers["User-Agent"] = wb_identity.desktop_cli_ua(account.realm)
+    request = urllib.request.Request(url, method="GET", headers=headers)
     try:
         with wb_accounts.urlopen(request, timeout=timeout, proxy=account.proxy) as response:
             raw = response.read()
