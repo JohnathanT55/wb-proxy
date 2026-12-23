@@ -20,8 +20,16 @@ if (-not $Tag) {
 if ($Tag -notmatch '^[A-Za-z0-9._-]+$') {
     throw "Invalid image tag: $Tag"
 }
+$BaseVersion = "2.2.1"
+$ProxyPy = Join-Path $Root "app\wb_proxy.py"
+if (Test-Path -LiteralPath $ProxyPy) {
+    $m = Select-String -LiteralPath $ProxyPy -Pattern '^BASE_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($m -and $m.Matches.Count -gt 0) {
+        $BaseVersion = $m.Matches[0].Groups[1].Value
+    }
+}
 
-Write-Host "==> Building wb-proxy-local:latest and wb-proxy-local:$Tag on $HostName..."
+Write-Host "==> Building wb-proxy-local:latest and wb-proxy-local:$Tag (WB_VERSION=$BaseVersion) on $HostName..."
 $TmpTar = Join-Path ([System.IO.Path]::GetTempPath()) ("wb-proxy-deploy-{0}.tar.gz" -f [System.Guid]::NewGuid().ToString("N"))
 try {
     & tar -C $Root --exclude="app/catalog" --exclude="__pycache__" --exclude="*.pyc" -czf $TmpTar Dockerfile requirements.txt .dockerignore app
@@ -31,17 +39,18 @@ try {
     $env:WB_DEPLOY_SSH_CFG = $SshConfig
     $env:WB_DEPLOY_HOST_EFFECTIVE = $HostName
     $env:WB_DEPLOY_TAG = $Tag
+    $env:WB_DEPLOY_VERSION = $BaseVersion
     $env:WB_DEPLOY_TAR = $TmpTar
     if ($SshConfig) {
-        & cmd /d /c 'ssh -F "%WB_DEPLOY_SSH_CFG%" "%WB_DEPLOY_HOST_EFFECTIVE%" "docker build --build-arg WB_VERSION=2.1.3-local.%WB_DEPLOY_TAG% -t wb-proxy-local:latest -t wb-proxy-local:%WB_DEPLOY_TAG% -" < "%WB_DEPLOY_TAR%"'
+        & cmd /d /c 'ssh -F "%WB_DEPLOY_SSH_CFG%" "%WB_DEPLOY_HOST_EFFECTIVE%" "docker build --build-arg WB_VERSION=%WB_DEPLOY_VERSION% -t wb-proxy-local:latest -t wb-proxy-local:%WB_DEPLOY_TAG% -" < "%WB_DEPLOY_TAR%"'
     } else {
-        & cmd /d /c 'ssh "%WB_DEPLOY_HOST_EFFECTIVE%" "docker build --build-arg WB_VERSION=2.1.3-local.%WB_DEPLOY_TAG% -t wb-proxy-local:latest -t wb-proxy-local:%WB_DEPLOY_TAG% -" < "%WB_DEPLOY_TAR%"'
+        & cmd /d /c 'ssh "%WB_DEPLOY_HOST_EFFECTIVE%" "docker build --build-arg WB_VERSION=%WB_DEPLOY_VERSION% -t wb-proxy-local:latest -t wb-proxy-local:%WB_DEPLOY_TAG% -" < "%WB_DEPLOY_TAR%"'
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Remote docker build failed (exit $LASTEXITCODE)"
     }
 } finally {
-    Remove-Item Env:WB_DEPLOY_SSH_CFG, Env:WB_DEPLOY_HOST_EFFECTIVE, Env:WB_DEPLOY_TAG, Env:WB_DEPLOY_TAR -ErrorAction SilentlyContinue
+    Remove-Item Env:WB_DEPLOY_SSH_CFG, Env:WB_DEPLOY_HOST_EFFECTIVE, Env:WB_DEPLOY_TAG, Env:WB_DEPLOY_VERSION, Env:WB_DEPLOY_TAR -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $TmpTar) {
         Remove-Item -LiteralPath $TmpTar -Force -ErrorAction SilentlyContinue
     }
