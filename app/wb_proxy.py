@@ -99,7 +99,7 @@ import wb_tiers
 import wb_upstream_pool
 import wb_webtools
 
-BASE_VERSION = "2.2.0"
+BASE_VERSION = "2.2.1"
 _VERSION_ENV_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$")
 LARGE_BODY_GZIP_THRESHOLD = 65536
 
@@ -28887,6 +28887,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             wall = int((time.time() - t_start) * 1000)
+            log(f"client disconnected, aborted upstream (protocol=responses model={model} wall={wall}ms)",
+                level="WARN", tag="stream")
             record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                          ttft_ms=first_ms,
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -29311,6 +29313,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             wall = int((time.time() - t_start) * 1000)
+            log(f"client disconnected, aborted upstream (protocol=messages model={model} wall={wall}ms)",
+                level="WARN", tag="stream")
             record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                          ttft_ms=first_ms,
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -30189,6 +30193,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 wall = int((time.time() - t_start) * 1000)
+                log(f"client disconnected, aborted upstream (protocol=chat model={model} wall={wall}ms)",
+                    level="WARN", tag="stream")
                 eff_ttft = first_ms if first_ms is not None else first_byte_ms
                 record_upstream_usage(upstream, model, last_usage, stream=True,
                              elapsed_ms=wall, ttft_ms=eff_ttft, ttfb_ms=first_byte_ms,

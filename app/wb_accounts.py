@@ -3417,6 +3417,7 @@ class Account(object):
         except Exception as exc:
             err_str = str(exc)
             if "401" in err_str or "Authorization" in err_str or "Unauthorized" in err_str:
+                locally_expired = bool(self.expires_at and self.expires_at <= time.time())
                 if self.refresh_token and self.refresh():
                     headers = self.headers(purpose="billing")
                     headers["X-Client-Platform"] = "web"
@@ -3432,6 +3433,13 @@ class Account(object):
                             self._set_last_error("登录已过期，请重新登录")
                             self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                         return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
+                elif locally_expired and self.refresh_token and not self.token_expired:
+                    return {
+                        "ok": False,
+                        "error": "本地令牌已过期且刷新暂未成功，请先点击「刷新凭证」重试",
+                        "need_relogin": False,
+                        "token_expired_local": True,
+                    }
                 else:
                     self._credits_401_streak += 1
                     if self._credits_401_streak >= 2 or self.token_expired:
@@ -3586,6 +3594,7 @@ class Account(object):
         except Exception as exc:
             err_str = str(exc)
             if "401" in err_str or "Authorization" in err_str or "Unauthorized" in err_str:
+                locally_expired = bool(self.expires_at and self.expires_at <= time.time())
                 if self.refresh_token and self.refresh():
                     try:
                         headers = self.headers(purpose="billing")
@@ -3600,6 +3609,13 @@ class Account(object):
                             self._set_last_error("登录已过期，请重新登录")
                             self._record_risk_event("need_relogin", "critical", "积分查询连续 401，需重新登录")
                         return {"ok": False, "error": "登录已过期，请在账号管理页重新扫码登录", "need_relogin": self._credits_401_streak >= 2 or self.token_expired}
+                elif locally_expired and self.refresh_token and not self.token_expired:
+                    return {
+                        "ok": False,
+                        "error": "本地令牌已过期且刷新暂未成功，请先点击「刷新凭证」重试",
+                        "need_relogin": False,
+                        "token_expired_local": True,
+                    }
                 else:
                     self._credits_401_streak += 1
                     if self._credits_401_streak >= 2 or self.token_expired:
@@ -4107,6 +4123,9 @@ class Account(object):
             self.last_error_detail = ""
             self.cooldown_until = 0.0
             self.token_expired = False
+            self._credits_401_streak = 0
+            if isinstance(self.credits, dict) and self.credits.get("need_relogin"):
+                self.credits.pop("need_relogin", None)
             self.last_used_at = time.time()
 
     def throttle_wait(self, model=None):
