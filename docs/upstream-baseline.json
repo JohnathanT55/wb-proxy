@@ -1,7 +1,7 @@
 {
   "repo": "ithtelab/workbuddy-manager",
-  "last_tag": "v2.12.8",
-  "last_commit_sha": "12e2eac1492133c3591f1372526d5658cd6203f6",
-  "updated_at": "2026-12-21",
-  "notes": "Baseline synced during Phase 1-4 audit; run scripts/check-upstream.py to inspect newer releases and commits."
+  "last_tag": "v2.12.9",
+  "last_commit_sha": "c66b0f6d8ca2e41cd7564e9c51611ec2ee9356b2",
+  "updated_at": "2026-12-23",
+  "notes": "Synced through upstream v2.12.9 (#546 relogin false-positive/clear & #481 stream disconnect logging)."
 }

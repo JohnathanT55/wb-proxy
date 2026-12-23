@@ -3,15 +3,19 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import io
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 APP_DIR = os.path.join(REPO_ROOT, "app")
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
+import wb_accounts  # noqa: E402
+import wb_proxy     # noqa: E402
 import wb_watchdog  # noqa: E402
 
 
@@ -224,6 +228,116 @@ class TestUpstreamTrackerScript(unittest.TestCase):
         self.assertEqual(summary["compare_status"], "fallback_recent")
         self.assertEqual(summary["p0_count"], 1)
         self.assertTrue(summary["has_important_updates"])
+
+
+class TestUpstreamV2129SyncFixes(unittest.TestCase):
+    def test_note_success_clears_need_relogin_and_streak(self):
+        acc = wb_accounts.Account({
+            "uid": "u-sync-546-a",
+            "accessToken": "tok-valid",
+            "refreshToken": "rt-valid",
+            "realm": "cn",
+        })
+        acc.token_expired = True
+        acc._credits_401_streak = 2
+        acc.credits = {"remain": 120, "need_relogin": True}
+
+        acc.note_success(model="deepseek-v4.1-flash")
+
+        self.assertFalse(acc.token_expired)
+        self.assertEqual(acc._credits_401_streak, 0)
+        self.assertNotIn("need_relogin", acc.credits)
+
+    def test_locally_expired_401_with_transient_refresh_failure_does_not_flag_need_relogin(self):
+        acc = wb_accounts.Account({
+            "uid": "u-sync-546-b",
+            "accessToken": "expired-tok",
+            "refreshToken": "rt-still-good",
+            "realm": "cn",
+        })
+        acc.expires_at = time.time() - 3600
+        acc.token_expired = False
+        acc.credits = {"remain": 88}
+
+        # Transient refresh failure (network/429) leaves token_expired=False
+        with mock.patch.object(wb_accounts, "http_json", side_effect=RuntimeError("HTTP 401 Unauthorized")), \
+                mock.patch.object(acc, "refresh", return_value=False):
+            r1 = acc._fetch_credits_cn_detailed()
+            r2 = acc._fetch_credits_cn_detailed()
+        self.assertFalse(r1["ok"])
+        self.assertFalse(r1["need_relogin"])
+        self.assertTrue(r1.get("token_expired_local"))
+        self.assertFalse(r2["need_relogin"])
+        self.assertEqual(acc._credits_401_streak, 0)
+        self.assertNotIn("need_relogin", acc.credits)
+
+        # Upstream 401/12153 during refresh sets token_expired=True -> immediately flags need_relogin
+        def fake_revoked_refresh():
+            acc.token_expired = True
+            return False
+
+        with mock.patch.object(wb_accounts, "http_json", side_effect=RuntimeError("HTTP 401 Unauthorized")), \
+                mock.patch.object(acc, "refresh", side_effect=fake_revoked_refresh):
+            r3 = acc._fetch_credits_cn_detailed()
+        self.assertFalse(r3["ok"])
+        self.assertTrue(r3["need_relogin"])
+        self.assertTrue(acc.credits.get("need_relogin"))
+
+    def test_chat_stream_client_disconnect_logs_clear_reason(self):
+        class _BrokenWFile:
+            def write(self, data):
+                raise BrokenPipeError("client closed")
+
+            def flush(self):
+                pass
+
+        class _OneChunkUpstream:
+            def __init__(self):
+                self.closed = False
+                self._sent = False
+
+            def readline(self):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b'data: {"id":"c1","choices":[{"delta":{"content":"hi"}}]}\n\n'
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                line = self.readline()
+                if not line:
+                    raise StopIteration
+                return line
+
+            def close(self):
+                self.closed = True
+
+        h = wb_proxy.Handler.__new__(wb_proxy.Handler)
+        h.path = "/v1/chat/completions"
+        h.wfile = _BrokenWFile()
+        h.headers = {}
+        h.key_entry = None
+        h._client_model = "deepseek-v4.1-flash"
+        h.send_response = lambda *a, **k: None
+        h.send_header = lambda *a, **k: None
+        h.end_headers = lambda *a, **k: None
+        h._key_id = lambda: ""
+        h._tap_capture = lambda **k: None
+
+        acc = wb_accounts.Account({"uid": "u-sync-481", "accessToken": "t", "realm": "cn"})
+        up = _OneChunkUpstream()
+        logs = []
+        usage_calls = []
+
+        with mock.patch.object(wb_proxy, "log", side_effect=lambda msg, **kw: logs.append((msg, kw))), \
+                mock.patch.object(wb_proxy, "record_upstream_usage", side_effect=lambda *a, **kw: usage_calls.append(kw)):
+            h._chat_stream_response(up, "deepseek-v4.1-flash", {}, acc, time.time(), realm="cn")
+
+        self.assertTrue(up.closed)
+        self.assertTrue(any("client disconnected" in m and kw.get("tag") == "stream" for m, kw in logs))
+        self.assertEqual(usage_calls[-1].get("outcome"), "client_aborted")
 
 
 if __name__ == "__main__":
