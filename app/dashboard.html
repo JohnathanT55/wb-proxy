@@ -8349,6 +8349,10 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <div style="font-size:12px;color:var(--dim)">监控目标 URL（每行一个，仅公网 http/https，逐跳防 SSRF）</div>
           <textarea id="wdTargets" class="mono" rows="2" style="width:100%;max-width:640px"></textarea>
         </div>
+        <div style="margin-bottom:8px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:4px"><input id="wdGhEnabled" type="checkbox"> 追踪 GitHub 参照仓库新 Release（通过 SMTP / QQ 同步提醒，每行一个 owner/repo）</label>
+          <textarea id="wdGhRepos" class="mono" rows="2" placeholder="ithtelab/workbuddy-manager" style="width:100%;max-width:640px"></textarea>
+        </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:10px;font-size:12px">
           <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
             <label><input id="wdLlmEnabled" type="checkbox"> LLM 判读</label>
@@ -19888,6 +19892,8 @@ async function loadWatchdogStatus(){
     setV('wdInterval', c.interval_hours || 12);
     setC('wdCheckComp', c.check_compensation !== false);
     setV('wdTargets', (c.targets || []).join('\n'));
+    setC('wdGhEnabled', c.github_releases && c.github_releases.enabled);
+    setV('wdGhRepos', ((c.github_releases && c.github_releases.repos) || []).join('\n'));
     setC('wdLlmEnabled', c.llm && c.llm.enabled);
     setV('wdLlmBase', c.llm && c.llm.base_url);
     setV('wdLlmModel', c.llm && c.llm.model);
@@ -19904,7 +19910,8 @@ async function loadWatchdogStatus(){
     setV('wdBotToken', c.astrbot && c.astrbot.has_token ? '***' : '');
     const last = d.last_run_at ? new Date(d.last_run_at * 1000).toLocaleString() : '尚未运行';
     const pend = Object.keys(d.pending || {}).length;
-    st.textContent = '上次检查: ' + last + ' · 基线数: ' + Object.keys(d.baselines || {}).length + ' · 待确认变更: ' + pend;
+    const ghCount = Object.keys(d.github_releases || {}).length;
+    st.textContent = '上次检查: ' + last + ' · 页面基线: ' + Object.keys(d.baselines || {}).length + ' · 仓库基线: ' + ghCount + ' · 待确认变更: ' + pend;
   } catch(e) {
     st.textContent = '';
   }
@@ -19918,6 +19925,10 @@ async function saveWatchdogConfig(btn){
     interval_hours: Number(gV('wdInterval') || 12),
     check_compensation: gC('wdCheckComp'),
     targets: gV('wdTargets').split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+    github_releases: {
+      enabled: gC('wdGhEnabled'),
+      repos: gV('wdGhRepos').split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+    },
     llm: { enabled: gC('wdLlmEnabled'), base_url: gV('wdLlmBase'), model: gV('wdLlmModel'), api_key: gV('wdLlmKey') },
     smtp: { enabled: gC('wdSmtpEnabled'), host: gV('wdSmtpHost'), port: Number(gV('wdSmtpPort') || 587), username: gV('wdSmtpUser'), password: gV('wdSmtpPass'), to_addr: gV('wdSmtpTo') },
     astrbot: { enabled: gC('wdBotEnabled'), webhook_url: gV('wdBotUrl'), target_id: gV('wdBotTarget'), token: gV('wdBotToken') },

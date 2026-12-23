@@ -1,0 +1,7 @@
+{
+  "repo": "ithtelab/workbuddy-manager",
+  "last_tag": "v2.12.8",
+  "last_commit_sha": "12e2eac1492133c3591f1372526d5658cd6203f6",
+  "updated_at": "2026-12-21",
+  "notes": "Baseline synced during Phase 1-4 audit; run scripts/check-upstream.py to inspect newer releases and commits."
+}

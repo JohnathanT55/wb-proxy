@@ -29,6 +29,17 @@ DEFAULT_TARGETS = [
     "https://www.workbuddy.cn/",
     "https://www.codebuddy.cn/",
 ]
+DEFAULT_GITHUB_REPOS = [
+    "ithtelab/workbuddy-manager",
+]
+_GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GH_CRITICAL_KEYWORDS = (
+    "11-128", "11140", "12403", "12153", "capacityunit", "风控", "封禁", "渠道校验",
+)
+_GH_WARNING_KEYWORDS = (
+    "11101", "11102", "6020", "6004", "401", "429", "ua", "user-agent",
+    "stream", "流式", "保活", "需重登", "积分", "补偿", "credit", "refresh",
+)
 
 _API_PATH_RE = re.compile(r"/(?:v[1-9]|billing|auth|console|api)/[A-Za-z0-9_./-]{2,80}")
 _ASSET_HASH_RE = re.compile(r"([A-Za-z0-9_-]+)[.-][0-9a-fA-F]{6,32}(\.(?:js|mjs|css))")
@@ -47,6 +58,10 @@ def default_config():
         "interval_hours": 12,
         "targets": list(DEFAULT_TARGETS),
         "check_compensation": True,
+        "github_releases": {
+            "enabled": False,
+            "repos": list(DEFAULT_GITHUB_REPOS),
+        },
         "llm": {
             "enabled": False,
             "base_url": "",
@@ -111,6 +126,27 @@ def normalize_config(raw, existing=None):
             break
     out["targets"] = targets or list(DEFAULT_TARGETS)
     out["check_compensation"] = bool(src.get("check_compensation", prev.get("check_compensation", True)))
+
+    prev_gh = prev.get("github_releases") if isinstance(prev.get("github_releases"), dict) else {}
+    src_gh = src.get("github_releases") if isinstance(src.get("github_releases"), dict) else {}
+    raw_repos = src_gh.get("repos", prev_gh.get("repos", DEFAULT_GITHUB_REPOS))
+    if isinstance(raw_repos, str):
+        raw_repos = [line.strip() for line in raw_repos.replace(",", "\n").splitlines()]
+    gh_repos = []
+    for item in (raw_repos if isinstance(raw_repos, list) else []):
+        val = str(item or "").strip()
+        if val.startswith(("https://github.com/", "http://github.com/")):
+            val = val.split("github.com/", 1)[1].strip("/")
+        if val.endswith(".git"):
+            val = val[:-4]
+        if _GH_REPO_RE.fullmatch(val) and val not in gh_repos:
+            gh_repos.append(val)
+        if len(gh_repos) >= 10:
+            break
+    out["github_releases"] = {
+        "enabled": bool(src_gh.get("enabled", prev_gh.get("enabled", False))),
+        "repos": gh_repos or list(DEFAULT_GITHUB_REPOS),
+    }
 
     prev_llm = prev.get("llm") if isinstance(prev.get("llm"), dict) else {}
     src_llm = src.get("llm") if isinstance(src.get("llm"), dict) else {}
@@ -585,20 +621,35 @@ def _state_path(accounts_dir):
 def load_state(accounts_dir):
     path = _state_path(accounts_dir)
     if not path or not os.path.isfile(path):
-        return {"baselines": {}, "pending": {}, "history": [], "last_run_at": 0.0, "last_compensation": None}
+        return {
+            "baselines": {},
+            "github_releases": {},
+            "pending": {},
+            "history": [],
+            "last_run_at": 0.0,
+            "last_compensation": None,
+        }
     try:
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
         if not isinstance(raw, dict):
             raise ValueError("bad state")
         raw.setdefault("baselines", {})
+        raw.setdefault("github_releases", {})
         raw.setdefault("pending", {})
         raw.setdefault("history", [])
         raw.setdefault("last_run_at", 0.0)
         raw.setdefault("last_compensation", None)
         return raw
     except (OSError, ValueError, TypeError):
-        return {"baselines": {}, "pending": {}, "history": [], "last_run_at": 0.0, "last_compensation": None}
+        return {
+            "baselines": {},
+            "github_releases": {},
+            "pending": {},
+            "history": [],
+            "last_run_at": 0.0,
+            "last_compensation": None,
+        }
 
 
 def _save_state(accounts_dir, state):
@@ -624,6 +675,39 @@ def _pick_cn_account(pool):
             if not getattr(acc, "is_api_key", False):
                 return acc
     return None
+
+
+def _classify_github_release(tag, name, body):
+    text = f"{tag}\n{name}\n{body}".lower()
+    crit = [kw for kw in _GH_CRITICAL_KEYWORDS if kw in text]
+    warn = [kw for kw in _GH_WARNING_KEYWORDS if kw in text]
+    if crit:
+        return "critical", f"新版本 {tag} 涉及高优协议/风控改动（命中: {', '.join(crit[:4])}）"
+    if warn:
+        return "warning", f"新版本 {tag} 涉及稳定性/兼容改动（命中: {', '.join(warn[:4])}）"
+    return "info", f"参照仓库发布新版本 {tag}"
+
+
+def fetch_github_latest_release(repo, fetcher=None):
+    """Fetch latest GitHub release metadata for an owner/repo using SSRF-safe fetcher."""
+    repo = str(repo or "").strip()
+    if not _GH_REPO_RE.fullmatch(repo):
+        raise ValueError(f"invalid GitHub repository: {repo!r}")
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    do_fetch = fetcher or safe_fetch_url
+    fetched = do_fetch(url)
+    data = json.loads(fetched.get("body") or "{}")
+    if not isinstance(data, dict) or not data.get("tag_name"):
+        raise ValueError(f"missing tag_name in release response for {repo}")
+    tag = str(data.get("tag_name") or "").strip()
+    return {
+        "repo": repo,
+        "tag": tag,
+        "name": str(data.get("name") or tag).strip(),
+        "published_at": str(data.get("published_at") or "").strip(),
+        "url": str(data.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}").strip(),
+        "body": str(data.get("body") or "").strip()[:1200],
+    }
 
 
 def run_check(accounts_dir, config, pool=None, fetcher=None, llm_poster=None,
@@ -680,6 +764,73 @@ def run_check(accounts_dir, config, pool=None, fetcher=None, llm_poster=None,
         findings.append(entry)
         alerts.append((analysis["severity"], f"{url}: {analysis['summary']}"))
 
+    gh_findings = []
+    gh_cfg = cfg.get("github_releases") or {}
+    if gh_cfg.get("enabled"):
+        gh_baselines = state.setdefault("github_releases", {})
+        for repo in (gh_cfg.get("repos") or []):
+            pending_key = f"github:{repo}"
+            try:
+                rel = fetch_github_latest_release(repo, fetcher=do_fetch)
+            except Exception as exc:
+                gh_findings.append({"repo": repo, "ok": False, "changed": False, "error": str(exc)[:300]})
+                continue
+            prev_rel = gh_baselines.get(repo)
+            if not prev_rel or not prev_rel.get("tag"):
+                gh_baselines[repo] = {
+                    "tag": rel["tag"],
+                    "name": rel["name"],
+                    "published_at": rel["published_at"],
+                    "url": rel["url"],
+                    "updated_at": ts,
+                }
+                state["pending"].pop(pending_key, None)
+                gh_findings.append({
+                    "repo": repo,
+                    "ok": True,
+                    "changed": False,
+                    "initialized": True,
+                    "tag": rel["tag"],
+                    "url": rel["url"],
+                })
+                continue
+            if rel["tag"] == prev_rel.get("tag"):
+                state["pending"].pop(pending_key, None)
+                gh_findings.append({
+                    "repo": repo,
+                    "ok": True,
+                    "changed": False,
+                    "tag": rel["tag"],
+                    "url": rel["url"],
+                })
+                continue
+            sev, summary = _classify_github_release(rel["tag"], rel["name"], rel["body"])
+            analysis = {"severity": sev, "summary": summary, "engine": "rules"}
+            state["pending"][pending_key] = {
+                "kind": "github_release",
+                "repo": repo,
+                "tag": rel["tag"],
+                "prev_tag": prev_rel.get("tag", ""),
+                "name": rel["name"],
+                "published_at": rel["published_at"],
+                "url": rel["url"],
+                "analysis": analysis,
+                "detected_at": ts,
+            }
+            gh_findings.append({
+                "repo": repo,
+                "ok": True,
+                "changed": True,
+                "prev_tag": prev_rel.get("tag", ""),
+                "tag": rel["tag"],
+                "url": rel["url"],
+                "analysis": analysis,
+            })
+            alerts.append((
+                sev,
+                f"GitHub {repo} {prev_rel.get('tag', '')} -> {rel['tag']}: {summary} ({rel['url']})",
+            ))
+
     comp_result = None
     if cfg.get("check_compensation"):
         cn_acc = _pick_cn_account(pool)
@@ -706,8 +857,9 @@ def run_check(accounts_dir, config, pool=None, fetcher=None, llm_poster=None,
     run_record = {
         "ts": ts,
         "findings": findings,
-        "changed_count": sum(1 for f in findings if f.get("changed")),
-        "error_count": sum(1 for f in findings if not f.get("ok")),
+        "github_releases": gh_findings,
+        "changed_count": sum(1 for f in findings if f.get("changed")) + sum(1 for g in gh_findings if g.get("changed")),
+        "error_count": sum(1 for f in findings if not f.get("ok")) + sum(1 for g in gh_findings if not g.get("ok")),
         "compensation": comp_result,
         "notifications": notify_result,
     }
@@ -730,11 +882,21 @@ def ack_baselines(accounts_dir, url=None, now=None):
         for target in targets:
             item = pending.pop(target, None)
             if item:
-                state["baselines"][target] = {
-                    "hash": item["hash"],
-                    "canonical": item["canonical"],
-                    "updated_at": ts,
-                }
+                if item.get("kind") == "github_release" or str(target).startswith("github:"):
+                    repo = item.get("repo") or str(target).split("github:", 1)[-1]
+                    state.setdefault("github_releases", {})[repo] = {
+                        "tag": item.get("tag", ""),
+                        "name": item.get("name", ""),
+                        "published_at": item.get("published_at", ""),
+                        "url": item.get("url", ""),
+                        "updated_at": ts,
+                    }
+                else:
+                    state["baselines"][target] = {
+                        "hash": item["hash"],
+                        "canonical": item["canonical"],
+                        "updated_at": ts,
+                    }
                 acked.append(target)
         _save_state(accounts_dir, state)
     return {"ok": True, "acked": acked}
@@ -751,6 +913,7 @@ def status(accounts_dir, config):
             u: {"hash": b.get("hash", ""), "updated_at": b.get("updated_at", 0.0)}
             for u, b in (state.get("baselines") or {}).items()
         },
+        "github_releases": state.get("github_releases") or {},
         "pending": state.get("pending") or {},
         "history": list(reversed(state.get("history") or []))[:20],
     }
