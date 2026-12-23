@@ -1,6 +1,6 @@
 FROM python:3.11.18-alpine
 
-ARG WB_VERSION=2.1.3-local
+ARG WB_VERSION=2.2.0
 
 ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \

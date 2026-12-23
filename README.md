@@ -157,6 +157,7 @@ curl http://127.0.0.1:8788/health
 ## 更多文档与开发说明
 
 - [更新日志（CHANGELOG.md）](CHANGELOG.md)：记录各版本新增功能与问题修复。
+- [日常维护与上游追踪指南（docs/MAINTENANCE.md）](docs/MAINTENANCE.md)：双雷达追踪、周/月运维节奏与代码快速定位表。
 - [媒体与生视频调用指南（docs/MEDIA_GUIDE.md）](docs/MEDIA_GUIDE.md)：文生图、改图与异步生成视频的详细调用方法。
 - [上游协议审查与维护路线图（docs/upstream-gap-analysis.md）](docs/upstream-gap-analysis.md)：面向维护者的详细技术对比与迭代记录。
 
