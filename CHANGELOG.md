@@ -2,7 +2,14 @@
 
 本项目基于 `wb-proxy v2.1.3` 单容器架构持续自维护，以下按阶段记录主要功能更新与问题修复。
 
-## [未发布 / 自维护持续更新]
+## [2.2.0] - 2026-12-23
+
+首个公开自维护里程碑版本（整合 Phase 1–4 全部协议对齐、稳定性增强与长期运维能力）：
+
+### 新增：上游实时追踪与自维护闭环
+- 新增 GitHub Actions 上游自动追踪工作流（`.github/workflows/upstream-tracker.yml`）与本地增量对比脚本（`scripts/check-upstream.py` + `docs/upstream-baseline.json`），自动按 P0/P1/Low 分级并去重提醒。
+- 内置上游改版监控（Watchdog）新增「GitHub 参照仓库新 Release 追踪」，支持在面板一键开启并通过 SMTP 邮件 / QQ（AstrBot）推送提醒。
+- 新增公开日常维护手册（`docs/MAINTENANCE.md`）与 `v2.2.0` 语义化版本对齐。
 
 ### Phase 4 —— 入站兼容、模型治理、改版监控与观测体验升级
 - **入站兼容与分域并发**：

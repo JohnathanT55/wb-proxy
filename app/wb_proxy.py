@@ -99,7 +99,7 @@ import wb_tiers
 import wb_upstream_pool
 import wb_webtools
 
-BASE_VERSION = "2.1.3-local"
+BASE_VERSION = "2.2.0"
 _VERSION_ENV_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$")
 LARGE_BODY_GZIP_THRESHOLD = 65536
 
