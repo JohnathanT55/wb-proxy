@@ -1,0 +1,120 @@
+name: Upstream Reference Tracker
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 Asia/Shanghai)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_issue:
+        description: "Open/update tracking issue even if only Low-priority commits exist"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check upstream reference repository diff
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check-upstream.py \
+            --baseline docs/upstream-baseline.json \
+            --output upstream-report.md \
+            --json-out upstream-summary.json
+          cat upstream-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update upstream-sync issue on new changes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = JSON.parse(fs.readFileSync('upstream-summary.json', 'utf8'));
+            const report = fs.readFileSync('upstream-report.md', 'utf8');
+            const forceIssue = '${{ inputs.force_issue }}' === 'true';
+
+            const shouldNotify = summary.has_important_updates || (forceIssue && summary.has_updates);
+            if (!shouldNotify) {
+              core.info('No important upstream changes detected; skipping issue notification.');
+              return;
+            }
+
+            const labelName = 'upstream-sync';
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+              });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: labelName,
+                  color: '0e8a16',
+                  description: 'Upstream reference repository release/protocol sync tracker',
+                });
+              } else {
+                throw err;
+              }
+            }
+
+            const marker = `<!-- upstream-sync:${summary.repo}:${summary.latest_tag}:${summary.latest_short_sha} -->`;
+            const title = `[Upstream Sync] ${summary.repo} 更新追踪 (${summary.latest_tag || 'main'} / ${summary.latest_short_sha || 'head'})`;
+            const body = `${marker}\n\n${report}`;
+
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: labelName,
+              per_page: 20,
+            });
+
+            const exactMatch = openIssues.find(i => (i.body || '').includes(marker));
+            if (exactMatch) {
+              core.info(`Issue #${exactMatch.number} already tracks ${summary.latest_tag}/${summary.latest_short_sha}; skipping duplicate.`);
+              return;
+            }
+
+            const existingTracker = openIssues.find(i => (i.body || '').includes(`<!-- upstream-sync:${summary.repo}:`));
+            if (existingTracker) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existingTracker.number,
+                title,
+                body,
+              });
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existingTracker.number,
+                body: `检测到上游新进展：\`${summary.latest_tag || '-'}\` / \`${summary.latest_short_sha || '-'}\`（P0: ${summary.p0_count}, P1: ${summary.p1_count}），已同步更新顶楼报告。`,
+              });
+              core.info(`Updated existing tracker issue #${existingTracker.number}.`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: [labelName],
+              });
+              core.info(`Created tracker issue #${created.number}.`);
+            }
