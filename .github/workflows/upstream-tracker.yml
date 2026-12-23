@@ -75,7 +75,7 @@ jobs:
             }
 
             const marker = `<!-- upstream-sync:${summary.repo}:${summary.latest_tag}:${summary.latest_short_sha} -->`;
-            const title = `[Upstream Sync] ${summary.repo} 更新追踪 (${summary.latest_tag || 'main'} / ${summary.latest_short_sha || 'head'})`;
+            const title = `[参照追踪] ${summary.repo} 变更记录 (${summary.latest_tag || 'main'} / ${summary.latest_short_sha || 'head'})`;
             const body = `${marker}\n\n${report}`;
 
             const { data: openIssues } = await github.rest.issues.listForRepo({
@@ -105,7 +105,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: existingTracker.number,
-                body: `检测到上游新进展：\`${summary.latest_tag || '-'}\` / \`${summary.latest_short_sha || '-'}\`（P0: ${summary.p0_count}, P1: ${summary.p1_count}），已同步更新顶楼报告。`,
+                body: `检测到参照仓库 \`${summary.repo}\` 新进展：\`${summary.latest_tag || '-'}\` / \`${summary.latest_short_sha || '-'}\`（P0: ${summary.p0_count}, P1: ${summary.p1_count}），已同步更新顶楼报告。`,
               });
               core.info(`Updated existing tracker issue #${existingTracker.number}.`);
             } else {
