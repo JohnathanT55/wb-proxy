@@ -297,21 +297,27 @@ def collect_upstream_diff(baseline, fetcher=None, token=""):
     }
 
 
+def _escape_issue_refs(text):
+    """Wrap bare #123 in backticks so GitHub does not auto-link to this repo."""
+    return re.sub(r"(?<![A-Za-z0-9_/`])#(\d+)", r"`#\1`", str(text or ""))
+
+
 def render_markdown(summary):
     repo = summary["repo"]
     lines = [
-        f"# 上游参照仓库增量追踪报告（`{repo}`）",
+        f"# 参照仓库变更追踪（`{repo}`）",
         "",
         f"- **检查时间（UTC）**：`{summary['checked_at']}`",
-        f"- **当前基线**：`{summary['baseline_tag'] or '-'}`（`{(summary['baseline_sha'] or '-')[:8]}`）",
-        f"- **上游最新**：`{summary['latest_tag'] or '-'}`（`{summary['latest_short_sha'] or '-'}`）",
+        f"- **参照仓库**：https://github.com/{repo}",
+        f"- **上次记录**：`{summary['baseline_tag'] or '-'}`（`{(summary['baseline_sha'] or '-')[:8]}`）",
+        f"- **最新状态**：`{summary['latest_tag'] or '-'}`（`{summary['latest_short_sha'] or '-'}`）",
         f"- **新增提交**：`{summary['ahead_by']}` 条（P0 高优 `{summary['p0_count']}` · P1 建议看 `{summary['p1_count']}` · Low 可忽略 `{summary['low_count']}`）",
         f"- **完整对比**：{summary['compare_url']}",
         "",
     ]
 
     if not summary["has_updates"]:
-        lines.append("当前上游参照仓库相对基线无新发布或新提交，无需操作。")
+        lines.append(f"参照仓库 `{repo}` 相对上次记录无新发布或新提交，无需操作。")
         return "\n".join(lines) + "\n"
 
     if summary["suggested_targets"]:
@@ -329,7 +335,7 @@ def render_markdown(summary):
                 lines.append(f"- 命中标签：`{', '.join(tri['reasons'])}`")
             if tri["targets"]:
                 lines.append(f"- 对应 `wb-proxy` 位置：`{', '.join(tri['targets'])}`")
-            body = (rel.get("body") or "").strip()
+            body = _escape_issue_refs((rel.get("body") or "").strip())
             if body:
                 snippet = body if len(body) <= 1800 else body[:1800].rstrip() + "\n...（已截断，请点击上方 Release 链接查看完整说明）"
                 lines.extend(["", "<details><summary>Release Notes 摘要</summary>", "", snippet, "", "</details>"])
@@ -341,7 +347,7 @@ def render_markdown(summary):
         lines.append("| 优先级 | Commit | 说明 | 命中词 | 对应 `wb-proxy` |")
         lines.append("| --- | --- | --- | --- | --- |")
         for c in important_commits:
-            subj = c["subject"].replace("|", "\\|")
+            subj = _escape_issue_refs(c["subject"]).replace("|", "\\|")
             reasons = ", ".join(c["triage"]["reasons"])
             targets = ", ".join(c["triage"]["targets"])
             lines.append(f"| **{c['triage']['priority']}** | [`{c['sha']}`]({c['url']}) | {subj} | `{reasons}` | `{targets}` |")
@@ -352,7 +358,7 @@ def render_markdown(summary):
         lines.append(f"<details><summary>其余 {len(low_commits)} 条 Low 优先级提交（多为 UI/部署/杂项，默认可跳过）</summary>")
         lines.append("")
         for c in low_commits[:25]:
-            lines.append(f"- [`{c['sha']}`]({c['url']}) {c['subject']}")
+            lines.append(f"- [`{c['sha']}`]({c['url']}) {_escape_issue_refs(c['subject'])}")
         lines.append("")
         lines.append("</details>")
         lines.append("")
