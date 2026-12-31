@@ -581,11 +581,17 @@ table.account-cards tr.acct-group-row td::before{content:none}
 .credit-summary{white-space:nowrap}
 .credit-kind{font-size:11px;font-weight:500;color:var(--dim)}
 .credit-stack{display:flex;flex-direction:column;align-items:flex-start;gap:3px;white-space:nowrap;min-width:0}
-.credit-main{display:inline-flex;align-items:baseline;gap:6px;line-height:1.15}
+.credit-stack.credit-expiring-soon{padding:3px 6px;border-radius:8px;background:var(--bad-soft);border-left:2px solid var(--bad)}
+.credit-main{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:4px 6px;line-height:1.15}
 .credit-main b{font-size:13px;font-weight:700;color:var(--accent2)}
 .credit-main .credit-total{font-size:11px;font-weight:500;color:var(--dim)}
-.credit-meta{display:inline-flex;align-items:center;gap:4px;min-height:17px}
+.credit-frozen-pill{font-size:10px;padding:1px 5px;color:var(--warn);background:var(--warn-soft);border:1px solid rgba(183,121,31,.35)}
+.credit-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;min-height:17px}
 .credit-meta .badge{font-size:10px;padding:1px 5px}
+.probe-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.probe-form select,.probe-form input{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 10px;color:var(--fg);font:inherit;font-size:12px}
+.probe-result{margin-top:10px;font-size:12px;color:var(--dim);padding:8px 12px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);display:none;line-height:1.6}
+.probe-result.show{display:block}
 @media (max-width:1100px){.realm-cards-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}.realm-cards-grid .gateway-ctrl{grid-column:span 2}}
 @media (max-width:720px){.realm-cards-grid{grid-template-columns:1fr!important}.realm-cards-grid .gateway-ctrl{grid-column:auto}.credit-summary{white-space:normal}}
 .acct-name{flex:1 1 80px;min-width:72px;font-weight:600;font-size:14px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -6180,6 +6186,34 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </div>
 
+  <!-- 模型连通性快捷探活 -->
+  <section id="gatewayProbeSection">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <h2 style="margin:0">模型连通性快捷探活</h2>
+      <div style="font-size:12px;color:var(--dim)">向指定出口发送一次轻量探活请求，快速校验账号可用性与首包延迟（TTFB / TTFT）</div>
+    </div>
+    <div class="probe-form">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)">出口
+        <select id="probeRealm" aria-label="探活出口">
+          <option value="auto">自动 (auto)</option>
+          <option value="cn">国内版 (cn)</option>
+          <option value="intl">国际版 (intl)</option>
+        </select>
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);flex:1;min-width:200px;max-width:340px">模型
+        <input id="probeModel" type="text" list="probeModelList" placeholder="deepseek-v4.1-flash" value="deepseek-v4.1-flash" style="width:100%" aria-label="探活模型">
+      </label>
+      <datalist id="probeModelList">
+        <option value="deepseek-v4.1-flash"></option>
+        <option value="deepseek-v4-pro"></option>
+        <option value="glm-5.2"></option>
+        <option value="hy4-preview-f"></option>
+      </datalist>
+      <button type="button" onclick="runModelProbe(this)">立即探活</button>
+    </div>
+    <div id="probeResultBox" class="probe-result" aria-live="polite"></div>
+  </section>
+
   <!-- 版本模型库与能力清单 -->
   <section id="gatewayModelsSection">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
@@ -8384,6 +8418,42 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         <div id="wdStatusText" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
       </section>
 
+      <section data-cat="system" id="notifyCenterSection">
+        <h2>通知中心与每日简报</h2>
+        <div style="font-size:12px;color:var(--dim);margin-bottom:10px">统一配置账号风险实时告警、每日健康简报以及多渠道推送。上方 Watchdog 中已配置的 SMTP 邮件与 QQ AstrBot 通道会自动协同工作。</div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input id="notifyRiskAlerts" type="checkbox"> 账号风险实时告警</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input id="notifyDigestEnabled" type="checkbox"> 每日健康简报</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)">发送时间
+            <input id="notifyDigestHour" type="number" min="0" max="23" value="9" style="width:62px" aria-label="每日简报小时"> :
+            <input id="notifyDigestMinute" type="number" min="0" max="59" value="30" style="width:62px" aria-label="每日简报分钟">
+          </label>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:12px;font-size:12px">
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label style="display:flex;align-items:center;gap:6px;font-weight:600"><input id="notifyTgEnabled" type="checkbox"> Telegram Bot</label>
+            <input id="notifyTgToken" type="password" placeholder="Bot Token (留空/***保留原值)" style="width:100%;margin-top:6px">
+            <input id="notifyTgChatId" type="text" placeholder="Chat ID (如 123456789 或 -100...)" style="width:100%;margin-top:6px">
+          </div>
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label style="display:flex;align-items:center;gap:6px;font-weight:600"><input id="notifyBarkEnabled" type="checkbox"> Bark 推送</label>
+            <input id="notifyBarkUrl" type="text" placeholder="https://api.day.app/<device_key>" style="width:100%;margin-top:6px">
+          </div>
+          <div style="border:1px solid var(--line);border-radius:8px;padding:8px">
+            <label style="display:flex;align-items:center;gap:6px;font-weight:600"><input id="notifyWhEnabled" type="checkbox"> 通用 Webhook</label>
+            <input id="notifyWhUrl" type="text" placeholder="https://example.com/webhook" style="width:100%;margin-top:6px">
+            <input id="notifyWhToken" type="password" placeholder="Bearer Token (可选，留空/***保留原值)" style="width:100%;margin-top:6px">
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--dim);margin-bottom:10px">提示：SMTP 邮件与 QQ AstrBot 通知通道复用上方「上游改版监控（Watchdog）」或通知配置中的设置，开启后可同时接收风险告警与每日简报。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" onclick="saveNotifyConfig(this)">保存通知配置</button>
+          <button type="button" class="sec" onclick="testNotifySend(this)">发送测试通知</button>
+          <button type="button" class="sec" onclick="runDailyDigestNow(this)">立即发送今日简报</button>
+        </div>
+        <div id="notifyStatusText" style="font-size:12px;color:var(--dim);margin-top:8px"></div>
+      </section>
+
       <section data-cat="system">
         <h2>运行信息</h2>
       <table>
@@ -8398,7 +8468,13 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </table>
       <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
         <button class="sec" onclick="loadSettings(true)">刷新</button>
+        <button type="button" class="sec" onclick="copyDiagnosticsSummary(this)">复制脱敏诊断摘要</button>
         <button class="sec" onclick="panelLogout()">退出面板登录</button>
+      </div>
+      <div id="diagPreviewWrap" style="display:none;margin-top:10px">
+        <div style="font-size:12px;color:var(--dim);margin-bottom:4px">脱敏诊断摘要（不包含 UID、邮箱、API Key、Token 或对话内容，可直接复制用于反馈排查）：</div>
+        <textarea id="diagPreviewBox" class="mono" rows="8" readonly
+                  style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--fg);font-size:12px"></textarea>
       </div>
     </section>
 
@@ -10312,6 +10388,19 @@ async function saveModelMapFromCell(input){
 function renderAvailableModels(){
   const tb = document.querySelector('#modelsTable tbody');
   if(!tb) return;
+  const probeList = document.getElementById('probeModelList');
+  if(probeList && Array.isArray(MODELS_DATA) && MODELS_DATA.length){
+    const seen = new Set();
+    const opts = [];
+    MODELS_DATA.forEach(m => {
+      const id = String((m && m.id) || '').trim();
+      if(id && !seen.has(id)){
+        seen.add(id);
+        opts.push('<option value="' + esc(id) + '"></option>');
+      }
+    });
+    if(opts.length) probeList.innerHTML = opts.join('');
+  }
   // 「对外名称」列只在模型别名开关打开时出现：开关关着时别名既不进 /v1/models
   // 也不改写请求，留着这一列只会让人以为填了没生效。表头与每行单元格一起显隐。
   const aliasOn = window.MODEL_ALIASES_ENABLED === true;
@@ -12730,7 +12819,16 @@ function accountRow(a){
   }
   const cred = a.credits;
   let expBadge = '';
-  if(cred && cred.expiring_today && Number(cred.expiring_today.count || 0) > 0){
+  let expiringSoon = false;
+  const frozenVal = cred ? Number(cred.frozen || 0) : 0;
+  const frozenBadge = frozenVal > 0
+    ? '<span class="badge mini credit-frozen-pill" title="已冻结积分（计费中或预扣冻结），不计入可用剩余积分">冻结 ' + esc(fmtCredits(frozenVal)) + '</span>'
+    : '';
+  if(cred && typeof cred.expiring_today === 'number' && cred.expiring_today > 0){
+    expiringSoon = true;
+    expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="今日到期积分：' + esc(fmtCredits(cred.expiring_today)) + '">今日到期 ' + esc(fmtCredits(cred.expiring_today)) + '</span>';
+  } else if(cred && cred.expiring_today && Number(cred.expiring_today.count || 0) > 0){
+    expiringSoon = true;
     const et = cred.expiring_today;
     const label = Number(et.count) > 1
       ? ('今日到期 ' + fmt(et.remain) + ' (' + et.count + '包)')
@@ -12742,8 +12840,10 @@ function accountRow(a){
     const sameCnt = Number(cred.earliest_expiring.same_day_count || 1);
     const extraPkg = sameCnt > 1 ? (' · 共' + sameCnt + '包/' + fmt(sameRem) + '分') : '';
     if(d <= 3 && d >= 0){
+      expiringSoon = true;
       const expEnd = String(cred.earliest_expiring.cycle_end_time || '');
-      expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + d.toFixed(1) + '天' + esc(extraPkg) + ')">临期' + (sameCnt > 1 ? '(' + sameCnt + '包)' : '') + '</span>';
+      const daysTxt = d < 1 ? '今日/1天内' : (Math.ceil(d) + '天内');
+      expBadge = '<span class="badge mini bad" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + d.toFixed(1) + '天' + esc(extraPkg) + ')">临期·' + esc(daysTxt) + (sameCnt > 1 ? '(' + sameCnt + '包)' : '') + '</span>';
     } else if(d <= 7 && d >= 0){
       const expEnd = String(cred.earliest_expiring.cycle_end_time || '');
       expBadge = '<span class="badge mini warn" style="font-size:10px;padding:1px 4px" title="最近套餐包将于 ' + esc(expEnd.slice(5,10)) + ' 到期 (剩' + Math.ceil(d) + '天' + esc(extraPkg) + ')">7天内到期' + (sameCnt > 1 ? '(' + sameCnt + '包)' : '') + '</span>';
@@ -12773,9 +12873,9 @@ function accountRow(a){
   // 所以同一份内容在 .acct-meta 里还留了一个只对窄屏可见的副本（见 acct-exp-meta）。
   const expBlock = '<div class="acct-exp acct-exp-inline" title="凭证到期：' + esc(expRaw) + '">到期：' + esc(expShort) + '</div>';
   const credText = cred
-    ? ('<div class="credit-stack">'
+    ? ('<div class="credit-stack' + (expiringSoon ? ' credit-expiring-soon' : '') + '">'
        + '<div class="credit-main"><b>' + fmt(cred.remain) + '</b>'
-       + '<span class="credit-total">/ ' + fmt(cred.size) + '</span></div>'
+       + '<span class="credit-total">/ ' + fmt(cred.size) + '</span>' + frozenBadge + '</div>'
        + '<div class="credit-meta">' + expBadge
        + '<span class="badge mini" style="cursor:pointer" onclick="openCreditsDetail(&quot;' + uidAttr + '&quot;)" title="点击查看积分与套餐明细">明细</span></div>'
        + '</div>')
@@ -15222,7 +15322,8 @@ function renderCreditsDetail(credits, acct){
     elBar.style.width = frac.toFixed(1) + "%";
     elBar.style.background = frac >= 90 ? "var(--bad)" : frac >= 70 ? "var(--warn)" : "var(--accent)";
   }
-  if(elUpdated) elUpdated.textContent = "更新时间: " + (credits.updated_iso || "刚刚");
+  const frozenModalVal = Number(credits.frozen || 0);
+  if(elUpdated) elUpdated.textContent = "更新时间: " + (credits.updated_iso || "刚刚") + (frozenModalVal > 0 ? (" · 冻结 " + fmtCredits(frozenModalVal)) : "");
 
   // 会员等级徽章
   const tierEl = document.getElementById("creditsModalTier");
@@ -18234,6 +18335,7 @@ async function loadSettings(showToast, opts){
         else { nextRepoLink.style.display = 'none'; }
       }
       if(typeof loadWatchdogStatus === 'function') loadWatchdogStatus();
+      if(typeof loadNotifyConfig === 'function') loadNotifyConfig();
       if(typeof loadModelRecoveryStatus === 'function') loadModelRecoveryStatus();
       if(typeof loadAccountRisks === 'function') loadAccountRisks();
       const affinityStableKey = data.affinity_stable_key_enabled === true;
@@ -19984,6 +20086,218 @@ async function testWatchdogNotify(btn){
     toast('测试通知已触发: ' + JSON.stringify((d && d.notifications) || {}), 'ok');
   } catch(e) {
     toast('测试通知失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function runModelProbe(btn){
+  const realmEl = document.getElementById('probeRealm');
+  const modelEl = document.getElementById('probeModel');
+  const box = document.getElementById('probeResultBox');
+  const realm = realmEl ? String(realmEl.value || 'auto').trim() : 'auto';
+  const model = (modelEl ? String(modelEl.value || '').trim() : '') || 'deepseek-v4.1-flash';
+  if(btn) btn.disabled = true;
+  if(box){
+    box.classList.add('show');
+    box.innerHTML = '<span>正在向 <b>' + esc(realm) + '</b> 发起探活请求（<span class="mono">' + esc(model) + '</span>）…</span>';
+  }
+  try {
+    if(GATEWAY_DOWN) throw new Error('服务已关闭');
+    const r = await fetch('/models/probe', {
+      method: 'POST',
+      headers: authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({model: model, realm: realm}),
+    });
+    if(r.status === 401 || r.status === 403){ panelSessionLost(); throw new Error('unauthorized'); }
+    const raw = await r.text();
+    let d = {};
+    try { d = raw ? JSON.parse(raw) : {}; } catch(e) { d = {ok: false, error: raw || ('HTTP ' + r.status)}; }
+    const ok = !!d.ok;
+    const parts = [];
+    parts.push(ok
+      ? '<span class="badge mini ok">探活成功</span>'
+      : '<span class="badge mini bad">探活失败</span>');
+    if(d.status != null) parts.push('HTTP <b class="mono">' + esc(String(d.status)) + '</b>');
+    if(d.realm) parts.push('命中出口: <b class="mono">' + esc(String(d.realm)) + '</b>');
+    if(d.model) parts.push('模型: <span class="mono">' + esc(String(d.model)) + '</span>');
+    if(d.account) parts.push('账号: <span class="mono">' + esc(String(d.account)) + '</span>');
+    const timings = [];
+    if(d.ttfb_ms != null) timings.push('TTFB ' + esc(String(d.ttfb_ms)) + 'ms');
+    if(d.ttft_ms != null) timings.push('TTFT ' + esc(String(d.ttft_ms)) + 'ms');
+    if(d.elapsed_ms != null) timings.push('总耗时 ' + esc(String(d.elapsed_ms)) + 'ms');
+    if(timings.length) parts.push('<span class="mono">' + timings.join(' · ') + '</span>');
+    let html = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' + parts.join(' ') + '</div>';
+    if(!ok && (d.error_kind || d.error)){
+      const errLine = (d.error_kind ? ('[' + d.error_kind + '] ') : '') + (d.error || '');
+      html += '<div style="margin-top:4px;color:var(--bad)" class="mono">' + esc(errLine) + '</div>';
+    }
+    if(box){
+      box.classList.add('show');
+      box.innerHTML = html;
+    }
+  } catch(e) {
+    if(box){
+      box.classList.add('show');
+      box.innerHTML = '<span class="badge mini bad">探活异常</span> <span style="color:var(--bad)">' + esc(e && e.message ? e.message : String(e)) + '</span>';
+    }
+    toast('模型探活失败: ' + (e && e.message ? e.message : String(e)), 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function copyDiagnosticsSummary(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await getJSON('/diagnostics/summary');
+    const text = (d && typeof d.text === 'string' && d.text.trim())
+      ? d.text
+      : JSON.stringify((d && d.summary) || d || {}, null, 2);
+    const wrap = document.getElementById('diagPreviewWrap');
+    const box = document.getElementById('diagPreviewBox');
+    if(box) box.value = text;
+    if(wrap) wrap.style.display = 'block';
+    let copied = false;
+    if(navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch(e) {
+        copied = false;
+      }
+    }
+    if(copied){
+      toast('脱敏诊断摘要已复制到剪贴板', 'ok');
+    } else {
+      if(box){
+        box.focus();
+        box.select();
+      }
+      toast('当前环境不支持直接写入剪贴板，请在下方文本框手动复制', 'warn');
+    }
+  } catch(e) {
+    toast('获取诊断摘要失败: ' + (e && e.message ? e.message : String(e)), 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+function _formatNotifyResults(notifications){
+  const n = notifications && typeof notifications === 'object' ? notifications : {};
+  const keys = Object.keys(n);
+  if(!keys.length) return '未启用任何通知通道';
+  return keys.map(k => {
+    const item = n[k] || {};
+    return k + ': ' + (item.ok ? '成功' : ('失败(' + (item.error || 'unknown') + ')'));
+  }).join(' · ');
+}
+
+async function loadNotifyConfig(){
+  const st = document.getElementById('notifyStatusText');
+  if(!st) return;
+  try {
+    const d = await getJSON('/notify/config');
+    const c = (d && d.config) || {};
+    const setV = (id, v) => { const e = document.getElementById(id); if(e) e.value = v == null ? '' : String(v); };
+    const setC = (id, v) => { const e = document.getElementById(id); if(e) e.checked = !!v; };
+    const digest = c.daily_digest || {};
+    const tg = c.telegram || {};
+    const bark = c.bark || {};
+    const wh = c.webhook || {};
+    setC('notifyRiskAlerts', c.realtime_risk_alerts);
+    setC('notifyDigestEnabled', digest.enabled);
+    setV('notifyDigestHour', digest.hour != null ? digest.hour : 9);
+    setV('notifyDigestMinute', digest.minute != null ? digest.minute : 30);
+    setC('notifyTgEnabled', tg.enabled);
+    setV('notifyTgToken', tg.has_bot_token ? '***' : (tg.bot_token || ''));
+    setV('notifyTgChatId', tg.chat_id || '');
+    setC('notifyBarkEnabled', bark.enabled);
+    setV('notifyBarkUrl', bark.url || '');
+    setC('notifyWhEnabled', wh.enabled);
+    setV('notifyWhUrl', wh.url || '');
+    setV('notifyWhToken', wh.has_token ? '***' : (wh.token || ''));
+    const active = [];
+    if(c.smtp && c.smtp.enabled) active.push('SMTP');
+    if(c.astrbot && c.astrbot.enabled) active.push('AstrBot');
+    if(tg.enabled) active.push('Telegram');
+    if(bark.enabled) active.push('Bark');
+    if(wh.enabled) active.push('Webhook');
+    const lastDate = (d && d.last_digest_date) ? String(d.last_digest_date) : '尚未发送';
+    st.textContent = '已启用通道: ' + (active.length ? active.join(' / ') : '无') + ' · 最近简报日期: ' + lastDate;
+  } catch(e) {
+    st.textContent = '';
+  }
+}
+
+async function saveNotifyConfig(btn){
+  const gV = id => { const e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; };
+  const gC = id => { const e = document.getElementById(id); return !!(e && e.checked); };
+  const clampInt = (raw, defVal, lo, hi) => {
+    const n = parseInt(String(raw || '').trim(), 10);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : defVal;
+  };
+  const payload = {
+    realtime_risk_alerts: gC('notifyRiskAlerts'),
+    daily_digest: {
+      enabled: gC('notifyDigestEnabled'),
+      hour: clampInt(gV('notifyDigestHour'), 9, 0, 23),
+      minute: clampInt(gV('notifyDigestMinute'), 30, 0, 59),
+    },
+    telegram: {
+      enabled: gC('notifyTgEnabled'),
+      bot_token: gV('notifyTgToken'),
+      chat_id: gV('notifyTgChatId'),
+    },
+    bark: {
+      enabled: gC('notifyBarkEnabled'),
+      url: gV('notifyBarkUrl'),
+    },
+    webhook: {
+      enabled: gC('notifyWhEnabled'),
+      url: gV('notifyWhUrl'),
+      token: gV('notifyWhToken'),
+    },
+  };
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/notify/config', payload);
+    toast('通知配置已保存', 'ok');
+    loadNotifyConfig();
+  } catch(e) {
+    toast('保存通知配置失败: ' + (e && e.message ? e.message : String(e)), 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function testNotifySend(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/notify/test', {});
+    const summary = _formatNotifyResults(d && d.notifications);
+    const st = document.getElementById('notifyStatusText');
+    if(st) st.textContent = '测试通知结果: ' + summary;
+    toast('测试通知已发送: ' + summary, 'ok');
+  } catch(e) {
+    toast('发送测试通知失败: ' + (e && e.message ? e.message : String(e)), 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function runDailyDigestNow(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/notify/digest/run', {});
+    const summary = _formatNotifyResults(d && d.notifications);
+    const dateTxt = (d && d.date) ? (' (' + d.date + ')') : '';
+    const st = document.getElementById('notifyStatusText');
+    if(st) st.textContent = '今日简报' + dateTxt + ': ' + summary;
+    toast((d && d.sent ? '今日简报已发送' : '今日简报已触发') + dateTxt + ': ' + summary, 'ok');
+    loadNotifyConfig();
+  } catch(e) {
+    toast('发送每日简报失败: ' + (e && e.message ? e.message : String(e)), 'bad');
   } finally {
     if(btn) btn.disabled = false;
   }
@@ -26412,8 +26726,8 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     },
     system: {
       title: '日志与系统',
-      desc: '日志落库、用量轮转治理、轨迹抓包、更新、版本回退和运行信息。',
-      items: ['用量日志轮转治理', '轨迹抓包回放 (Trace Tap)', '日志落库', '统计时区', '更新', '版本回退', '运行信息']
+      desc: '日志落库、用量轮转治理、轨迹抓包、通知简报、更新、版本回退和运行信息。',
+      items: ['用量日志轮转治理', '轨迹抓包回放 (Trace Tap)', '日志落库', '统计时区', '更新', '版本回退', '上游改版监控（Watchdog）', '通知中心与每日简报', '运行信息']
     }
   };
 
