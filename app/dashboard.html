@@ -8561,6 +8561,11 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
             <input id="tapCfgMaxSessions" type="number" min="10" max="5000" step="10" value="300"
                    style="width:80px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px;color:var(--fg);font:inherit">
           </label>
+          <label style="font-size:12px;color:var(--dim);display:inline-flex;align-items:center;gap:5px" title="超出体积上限时自动按时间从旧到新淘汰记录并回收 SQLite 磁盘空间；填 0 表示不限体积">
+            体积上限(MB)
+            <input id="tapCfgMaxSizeMb" type="number" min="0" max="2048" step="10" value="50"
+                   style="width:76px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 8px;color:var(--fg);font:inherit">
+          </label>
           <button onclick="saveTapTabConfig(this)">保存配置</button>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -23925,9 +23930,13 @@ async function loadTapConfig(){
     if(rd) rd.value = String(cfg.retention_days || 7);
     const ms = document.getElementById('tapCfgMaxSessions');
     if(ms) ms.value = String(cfg.max_sessions || 300);
+    const sz = document.getElementById('tapCfgMaxSizeMb');
+    if(sz) sz.value = String(cfg.max_size_mb != null ? cfg.max_size_mb : 50);
     const badge = document.getElementById('tapStatsBadge');
     if(badge){
+      const sizeText = (st.size_mb != null ? st.size_mb : 0) + ' MB' + (cfg.max_size_mb ? (' / 上限 ' + cfg.max_size_mb + ' MB') : ' / 不限');
       badge.innerHTML = '状态：<b>' + (cfg.enabled ? '<span style="color:var(--accent2)">已启用</span>' : '未开启') + '</b>'
+        + ' · 占用 <b>' + esc(sizeText) + '</b>'
         + ' · 会话 <b>' + esc(st.sessions || 0) + '</b> · 轮次 <b>' + esc(st.turns || 0) + '</b>'
         + ' · Token 入 ' + esc(fmtCompact(st.prompt_tokens || 0)) + ' / 出 ' + esc(fmtCompact(st.completion_tokens || 0));
     }
@@ -23942,6 +23951,8 @@ async function saveTapTabConfig(btn){
   const maxBody = Math.floor(Number((document.getElementById('tapCfgMaxBody') || {}).value || 524288));
   const retDays = Math.floor(Number((document.getElementById('tapCfgRetentionDays') || {}).value || 7));
   const maxSess = Math.floor(Number((document.getElementById('tapCfgMaxSessions') || {}).value || 300));
+  const rawMaxSz = (document.getElementById('tapCfgMaxSizeMb') || {}).value;
+  const maxSizeMb = rawMaxSz === '' || rawMaxSz == null ? 50 : Math.max(0, Math.floor(Number(rawMaxSz)));
   if(btn) btn.disabled = true;
   try {
     await postJSON('/tap/config', {
@@ -23949,6 +23960,7 @@ async function saveTapTabConfig(btn){
       max_body: maxBody,
       retention_days: retDays,
       max_sessions: maxSess,
+      max_size_mb: maxSizeMb,
     });
     toast(en ? 'Trace Tap 已启用' : 'Trace Tap 已关闭', 'ok');
     await loadTapConfig();
@@ -23963,7 +23975,8 @@ async function pruneTapData(btn){
   if(btn) btn.disabled = true;
   try {
     const r = await postJSON('/tap/prune', {});
-    toast('清理完成：删除 ' + (r.turns || 0) + ' 轮，' + (r.sessions || 0) + ' 个会话', 'ok');
+    const szHint = (r && r.size_mb != null) ? ('，当前占用 ' + r.size_mb + ' MB') : '';
+    toast('清理完成：删除 ' + (r.turns || 0) + ' 轮，' + (r.sessions || 0) + ' 个会话' + szHint, 'ok');
     await loadTapPage();
   } catch(e) {
     toast('清理失败: ' + e.message, 'bad');

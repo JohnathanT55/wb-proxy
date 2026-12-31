@@ -1,7 +1,7 @@
 {
   "repo": "ithtelab/workbuddy-manager",
-  "last_tag": "v2.12.9",
-  "last_commit_sha": "c66b0f6d8ca2e41cd7564e9c51611ec2ee9356b2",
-  "updated_at": "2026-12-23",
-  "notes": "Synced through upstream v2.12.9 (#546 relogin false-positive/clear & #481 stream disconnect logging)."
+  "last_tag": "v2.19.4",
+  "last_commit_sha": "d55a67862f0a5b8ad88e2a2e34240b1ced6f9870",
+  "updated_at": "2026-12-31",
+  "notes": "Baseline synced through v2.19.4 (billing expiry/frozen credits, midstream rejection/model-busy, token early-expiry recovery, travel validation, Anthropic model metadata)."
 }

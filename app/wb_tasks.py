@@ -759,7 +759,15 @@ def _travel_status(account):
                                  headers=account.headers("chat"))
     with _accounts.urlopen(req, timeout=10, proxy=account.proxy) as resp:
         d = json.loads(resp.read().decode("utf-8"))
-        return d.get("data") or {}
+        code = d.get("code")
+        if code not in (None, 0, 200, "0", "200"):
+            raise RuntimeError(f"code={code} msg={d.get('msg') or d.get('message') or ''}")
+        data = d.get("data") or {}
+        if d.get("agreed") is False or data.get("agreed") is False:
+            return {"state": "setup_required", "agreed": False}
+        if d.get("active") is False or data.get("active") is False or data.get("enabled") is False:
+            return {"state": "unavailable", "active": False}
+        return data
 
 
 def ensure_buddy(account, gap=1.0):
@@ -817,13 +825,20 @@ def do_cat_travel(account):
     except Exception as exc:
         return {"ok": False, "msg": f"查询旅行状态失败: {exc}"}
 
-    state = st.get("state")
+    state = str(st.get("state") or "").strip().lower()
+    if state == "setup_required":
+        return {"ok": False, "action": "setup", "msg": "请先在官方 WorkBuddy 客户端同意协议并完成猫猫领养"}
+    if state == "unavailable":
+        return {"ok": True, "action": "skip", "msg": "猫猫旅行活动当前未开放，已跳过"}
     if state == "arrived":
         # 领奖 (官方前端: POST travel/claim body {})
         req_cl = urllib.request.Request(CHAT_BASE + "/activity/growth/buddy/travel/claim", data=b"{}", method="POST", headers=headers)
         try:
             with _accounts.urlopen(req_cl, timeout=10, proxy=account.proxy) as resp:
                 c_res = json.loads(resp.read().decode("utf-8"))
+                code = c_res.get("code")
+                if code not in (None, 0, 200, "0", "200"):
+                    return {"ok": False, "msg": f"领奖被拒绝: code={code} {c_res.get('msg') or ''}".strip()}
                 credit = (c_res.get("data") or {}).get("reward_credit", 0)
                 account.fetch_credits()
                 return {"ok": True, "action": "claim", "credit": credit, "msg": f"旅行归来领奖成功！获得 {credit} 积分"}

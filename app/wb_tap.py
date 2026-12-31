@@ -26,6 +26,7 @@ SETTING_KEY = "tap_config"
 DEFAULT_MAX_BODY = 512 * 1024
 DEFAULT_RETENTION_DAYS = 7
 DEFAULT_MAX_SESSIONS = 300
+DEFAULT_MAX_SIZE_MB = 50
 
 _SESSION_IDLE_SECONDS = 12 * 3600
 _PRUNE_EVERY = 32
@@ -231,6 +232,18 @@ def _clamp_int(value, default, lo, hi):
     return max(lo, min(value, hi))
 
 
+def _clamp_nonneg_int(value, default, hi):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    if num < 0:
+        return default
+    return min(num, hi)
+
+
 def get_config(accounts_dir=None):
     """Return normalized Trace Tap configuration."""
     acc_dir = _resolve_accounts_dir(accounts_dir)
@@ -252,6 +265,7 @@ def get_config(accounts_dir=None):
         "max_body": _clamp_int(raw.get("max_body"), DEFAULT_MAX_BODY, 4096, 8 * 1024 * 1024),
         "retention_days": _clamp_int(raw.get("retention_days"), DEFAULT_RETENTION_DAYS, 1, 90),
         "max_sessions": _clamp_int(raw.get("max_sessions"), DEFAULT_MAX_SESSIONS, 10, 5000),
+        "max_size_mb": _clamp_nonneg_int(raw.get("max_size_mb"), DEFAULT_MAX_SIZE_MB, 2048),
     }
 
 
@@ -270,6 +284,7 @@ def save_config(accounts_dir, patch):
         ("max_body", 4096, 8 * 1024 * 1024),
         ("retention_days", 1, 90),
         ("max_sessions", 10, 5000),
+        ("max_size_mb", 0, 2048),
     ):
         if key in patch:
             val = patch[key]
@@ -908,15 +923,34 @@ def db_path(usage_dir=None):
     return os.path.join(udir, "tap.sqlite3")
 
 
+def _db_total_bytes(path):
+    """Return total on-disk bytes for tap.sqlite3 plus WAL/SHM sidecars."""
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = path + suffix
+        try:
+            if os.path.exists(p):
+                total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+
 def _connect(usage_dir=None, create=False):
     path = db_path(usage_dir)
-    if not create and not os.path.exists(path):
+    existed = os.path.exists(path)
+    if not create and not existed:
         return None
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    if not existed:
+        try:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        except sqlite3.OperationalError:
+            pass
     try:
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.OperationalError:
@@ -1164,7 +1198,9 @@ def capture(
                 conn.close()
 
             _TURN_WRITES += 1
-            if _TURN_WRITES >= _PRUNE_EVERY:
+            size_cap_bytes = int(cfg.get("max_size_mb") or 0) * 1024 * 1024
+            over_size = size_cap_bytes > 0 and _db_total_bytes(db_path(udir)) > size_cap_bytes
+            if _TURN_WRITES >= _PRUNE_EVERY or over_size:
                 _TURN_WRITES = 0
                 prune(accounts_dir=accounts_dir, usage_dir=udir, now=ts_now)
         return turn_id
@@ -1172,21 +1208,59 @@ def capture(
         return None
 
 
-def prune(accounts_dir=None, usage_dir=None, retention_days=None, max_sessions=None, now=None):
-    """Delete expired turns, enforce `max_sessions`, and drop empty sessions."""
+def _reclaim_db_space(conn):
+    """Reclaim freed SQLite pages back to the OS and truncate WAL."""
+    vacuumed = False
+    old_iso = conn.isolation_level
+    try:
+        conn.commit()
+        conn.isolation_level = None
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+        conn.execute("VACUUM")
+        vacuumed = True
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.isolation_level = old_iso
+    return vacuumed
+
+
+def prune(
+    accounts_dir=None,
+    usage_dir=None,
+    retention_days=None,
+    max_sessions=None,
+    max_size_mb=None,
+    max_size_bytes=None,
+    now=None,
+):
+    """Delete expired turns, enforce `max_sessions` and `max_size_mb`, and reclaim disk space."""
     udir = _resolve_usage_dir(usage_dir, accounts_dir)
     if not udir:
-        return {"turns": 0, "sessions": 0}
+        return {"turns": 0, "sessions": 0, "size_bytes": 0, "size_mb": 0.0, "vacuumed": False}
     cfg = get_config(accounts_dir)
     days = cfg["retention_days"] if retention_days is None else max(1, int(retention_days))
     keep = cfg["max_sessions"] if max_sessions is None else max(1, int(max_sessions))
+    if max_size_bytes is not None:
+        limit_bytes = max(0, int(max_size_bytes))
+    else:
+        cap_mb = cfg["max_size_mb"] if max_size_mb is None else max(0, int(max_size_mb))
+        limit_bytes = cap_mb * 1024 * 1024
     ts_now = int(time.time()) if now is None else int(now)
     cutoff = ts_now - days * 86400
+    path = db_path(udir)
 
     with _LOCK:
         conn = _connect(udir, create=False)
         if conn is None:
-            return {"turns": 0, "sessions": 0}
+            return {"turns": 0, "sessions": 0, "size_bytes": 0, "size_mb": 0.0, "vacuumed": False}
         try:
             cur_old = conn.execute("DELETE FROM tap_turns WHERE ts < ?", (cutoff,))
             deleted_turns = int(cur_old.rowcount or 0)
@@ -1206,7 +1280,62 @@ def prune(accounts_dir=None, usage_dir=None, retention_days=None, max_sessions=N
             )
             deleted_sessions += int(cur_empty.rowcount or 0)
             conn.commit()
-            return {"turns": deleted_turns, "sessions": deleted_sessions}
+
+            vacuumed = False
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+
+            # Reclaim space after time/session deletions if freelist is meaningful or DB is over cap.
+            freelist = 0
+            try:
+                fl_row = conn.execute("PRAGMA freelist_count").fetchone()
+                freelist = int(fl_row[0]) if fl_row else 0
+            except sqlite3.OperationalError:
+                freelist = 0
+            if (deleted_turns > 0 and freelist >= 64) or (limit_bytes > 0 and freelist > 0 and _db_total_bytes(path) > limit_bytes):
+                vacuumed = _reclaim_db_space(conn) or vacuumed
+
+            # Enforce max_size_mb / max_size_bytes by evicting oldest turns down to 85% watermark.
+            if limit_bytes > 0 and _db_total_bytes(path) > limit_bytes:
+                target_bytes = max(4096, int(limit_bytes * 0.85))
+                for _ in range(12):
+                    if _db_total_bytes(path) <= target_bytes:
+                        break
+                    total_turns_row = conn.execute("SELECT COUNT(*) AS c FROM tap_turns").fetchone()
+                    total_turns = int(total_turns_row["c"] or 0) if total_turns_row else 0
+                    if total_turns <= 0:
+                        break
+                    evict_n = max(1, (total_turns + 4) // 5)
+                    cur_ev = conn.execute(
+                        "DELETE FROM tap_turns WHERE id IN ("
+                        "SELECT id FROM tap_turns ORDER BY ts ASC, id ASC LIMIT ?)",
+                        (evict_n,),
+                    )
+                    evicted = int(cur_ev.rowcount or 0)
+                    deleted_turns += evicted
+                    conn.execute(
+                        "UPDATE tap_sessions SET turns = ("
+                        "SELECT COUNT(*) FROM tap_turns t WHERE t.session_id = tap_sessions.id)"
+                    )
+                    cur_e2 = conn.execute(
+                        "DELETE FROM tap_sessions WHERE id NOT IN (SELECT DISTINCT session_id FROM tap_turns)"
+                    )
+                    deleted_sessions += int(cur_e2.rowcount or 0)
+                    conn.commit()
+                    vacuumed = _reclaim_db_space(conn) or vacuumed
+                    if evicted <= 0:
+                        break
+
+            final_bytes = _db_total_bytes(path)
+            return {
+                "turns": deleted_turns,
+                "sessions": deleted_sessions,
+                "size_bytes": final_bytes,
+                "size_mb": round(final_bytes / (1024 * 1024), 2),
+                "vacuumed": vacuumed,
+            }
         finally:
             conn.close()
 
@@ -1220,10 +1349,13 @@ def stats(usage_dir=None):
         "completion_tokens": 0,
         "first_at": None,
         "last_at": None,
+        "size_bytes": 0,
+        "size_mb": 0.0,
     }
     udir = _resolve_usage_dir(usage_dir)
     if not udir:
         return empty
+    path = db_path(udir)
     with _LOCK:
         conn = _connect(udir, create=False)
         if conn is None:
@@ -1236,6 +1368,7 @@ def stats(usage_dir=None):
                 "COALESCE(SUM(completion_tokens), 0) AS ct, "
                 "MIN(created_at) AS first_at, MAX(updated_at) AS last_at FROM tap_sessions"
             ).fetchone()
+            size_bytes = _db_total_bytes(path)
             return {
                 "sessions": int(row["sessions"] or 0),
                 "turns": int(row["turns"] or 0),
@@ -1243,6 +1376,8 @@ def stats(usage_dir=None):
                 "completion_tokens": int(row["ct"] or 0),
                 "first_at": row["first_at"],
                 "last_at": row["last_at"],
+                "size_bytes": size_bytes,
+                "size_mb": round(size_bytes / (1024 * 1024), 2),
             }
         finally:
             conn.close()

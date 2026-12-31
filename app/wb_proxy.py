@@ -99,7 +99,7 @@ import wb_tiers
 import wb_upstream_pool
 import wb_webtools
 
-BASE_VERSION = "2.2.1"
+BASE_VERSION = "2.2.2"
 _VERSION_ENV_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$")
 LARGE_BODY_GZIP_THRESHOLD = 65536
 
@@ -17891,6 +17891,199 @@ def rate_limit_code(detail):
     return obj.get("code") if isinstance(obj, dict) else None
 
 
+_MODEL_BUSY_RE = re.compile(
+    r"^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.,;:!。，；：！])",
+    re.I,
+)
+
+
+def _extract_retry_after_seconds(obj):
+    if not isinstance(obj, dict):
+        return None
+    for node in (obj, obj.get("error"), obj.get("retry_policy"), (obj.get("error") or {}).get("retry_policy") if isinstance(obj.get("error"), dict) else None):
+        if not isinstance(node, dict):
+            continue
+        raw = node.get("retry_after")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(float(raw))
+            if 0 < val <= 86400:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def classify_midstream_error(obj):
+    """Detect terminal upstream error frames inside an HTTP 200 SSE stream.
+
+    Returns ``None`` for normal content/usage chunks, or a dict:
+    ``{"kind": ..., "status": ..., "code": ..., "message": ..., "retry_after": ...}``.
+    - ``channel_check_rejected`` (11-128 / 11128): terminal, MUST NOT cool down account.
+    - ``model_busy`` (14003 + model busy wording/reason): terminal, model-scoped cooldown only.
+    - ``stream_error``: generic upstream error object inside stream.
+    """
+    if not isinstance(obj, dict) or obj.get("choices"):
+        return None
+    err_node = obj.get("error") if isinstance(obj.get("error"), dict) else None
+    raw_code = str(
+        (err_node or {}).get("code")
+        or obj.get("code")
+        or obj.get("errCode")
+        or obj.get("error_code")
+        or ""
+    ).strip()
+    texts = []
+    for node in (obj, err_node):
+        if not isinstance(node, dict):
+            continue
+        for k in ("msg", "message", "displayMsg", "displayTips"):
+            v = node.get(k)
+            if isinstance(v, str) and v.strip():
+                texts.append(v.strip())
+    combined = " ".join(texts)
+    if not err_node and not raw_code:
+        return None
+    if not err_node and raw_code in ("0", "200"):
+        return None
+
+    # 1. Channel check rejection (11-128 / 11128)
+    if raw_code in ("11128", "11-128") or is_channel_rejection(400, f"{raw_code} {combined}"):
+        return {
+            "kind": "channel_check_rejected",
+            "status": 400,
+            "code": "channel_check_rejected",
+            "message": "本次请求未通过上游渠道校验，请使用官方支持的客户端。",
+            "retry_after": None,
+        }
+
+    # 2. Model busy (14003 + model_busy reason or wording)
+    reason = str((err_node or {}).get("reason") or obj.get("reason") or "").strip().lower()
+    is_busy = reason == "model_busy" or any(_MODEL_BUSY_RE.match(t) for t in texts)
+    wait = _extract_retry_after_seconds(obj)
+    if raw_code == "14003" or (raw_code == "rate_limit_exceeded" and reason == "model_busy"):
+        if is_busy:
+            msg = f"14003: 模型繁忙，请 {wait} 秒后再试。" if wait else "14003: 模型繁忙，请稍后再试。"
+            return {
+                "kind": "model_busy",
+                "status": 429,
+                "code": "rate_limit_exceeded",
+                "reason": "model_busy",
+                "message": msg,
+                "retry_after": wait,
+            }
+        msg = f"14003: 上游请求过于频繁，请 {wait} 秒后再试。" if wait else "14003: 上游请求过于频繁，请稍后再试。"
+        return {
+            "kind": "rate_limit",
+            "status": 429,
+            "code": "rate_limit_exceeded",
+            "message": msg,
+            "retry_after": wait,
+        }
+
+    if err_node is not None:
+        return {
+            "kind": "stream_error",
+            "status": 502,
+            "code": raw_code or "upstream_error",
+            "message": (combined or "upstream stream error")[:300],
+            "retry_after": wait,
+        }
+    return None
+
+
+def _anthropic_model_metadata(m):
+    """Build Anthropic `/v1/models` capability metadata from an OpenAI model entry."""
+    meta = {
+        k: m[k]
+        for k in ("image_generation", "video_generation", "supports_images")
+        if isinstance(m.get(k), bool)
+    }
+    if isinstance(m.get("modalities"), dict):
+        meta["modalities"] = m["modalities"]
+    if meta.get("image_generation") or meta.get("video_generation"):
+        return meta
+
+    for src, dst in (("context_length", "max_input_tokens"), ("max_output_tokens", "max_tokens")):
+        val = m.get(src)
+        if type(val) is int and val > 0:
+            meta[src] = meta[dst] = val
+        native = m.get(dst)
+        if type(native) is int and native > 0:
+            meta[dst] = native
+
+    caps = {}
+    inputs = (meta.get("modalities") or {}).get("input")
+    if "supports_images" in meta:
+        caps["image_input"] = {"supported": meta["supports_images"]}
+    elif isinstance(inputs, list):
+        caps["image_input"] = {"supported": "image" in inputs}
+
+    raw_efforts = m.get("reasoning_supported_efforts")
+    efforts = [e for e in raw_efforts if isinstance(e, str) and e] if isinstance(raw_efforts, list) else []
+    levels = m.get("supported_reasoning_levels")
+    if not efforts and isinstance(levels, list):
+        efforts = [
+            v["effort"] for v in levels
+            if isinstance(v, dict) and isinstance(v.get("effort"), str) and v["effort"]
+        ]
+    thinking = m.get("supports_reasoning")
+    if efforts and thinking is not False:
+        meta["reasoning_supported_efforts"] = efforts
+        meta["supported_reasoning_levels"] = [{"effort": e} for e in efforts]
+        if m.get("reasoning_default_effort") in efforts:
+            meta["reasoning_default_effort"] = m["reasoning_default_effort"]
+        names = ("low", "medium", "high", "xhigh", "max")
+        caps["effort"] = {
+            "supported": any(e in efforts for e in names),
+            **{name: {"supported": name in efforts} for name in names},
+        }
+
+    if efforts or isinstance(thinking, bool):
+        supported = thinking is not False
+        meta["supports_reasoning"] = supported
+        caps["thinking"] = {
+            "supported": supported,
+            "types": {
+                "enabled": {"supported": supported},
+                "adaptive": {"supported": supported},
+            },
+        }
+    if caps:
+        meta["capabilities"] = caps
+    return meta
+
+
+def _as_anthropic_models(payload):
+    """Convert OpenAI `/v1/models` list shape to Anthropic `/v1/models` shape."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return payload
+    rows = []
+    for m in payload["data"]:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        created = m.get("created") or 0
+        try:
+            created_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(created)))
+        except (OSError, ValueError, TypeError):
+            created_iso = "1970-01-01T00:00:00Z"
+        entry = {
+            "type": "model",
+            "id": str(m["id"]),
+            "display_name": str(m.get("name") or m.get("id")),
+            "created_at": created_iso,
+        }
+        entry.update(_anthropic_model_metadata(m))
+        rows.append(entry)
+    return {
+        "data": rows,
+        "has_more": False,
+        "first_id": rows[0]["id"] if rows else None,
+        "last_id": rows[-1]["id"] if rows else None,
+    }
+
+
 def rate_limit_is_soft_shape(detail):
     """True when a 429 body names a rate limit, whatever its scope.
 
@@ -23783,6 +23976,8 @@ class Handler(BaseHTTPRequestHandler):
         meta = catalog_meta(meta_realm)
         if meta:
             payload["catalog"] = meta
+        if self.headers.get("anthropic-version"):
+            return self._json(200, _as_anthropic_models(payload))
         return self._json(200, payload)
 
     def _get_v1_balance_summary(self):
@@ -30098,6 +30293,53 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             maybe = None
                         if isinstance(maybe, dict):
+                            mid_err = classify_midstream_error(maybe)
+                            if mid_err is not None:
+                                try:
+                                    upstream.close()
+                                except Exception:
+                                    pass
+                                err_obj = {
+                                    "type": "rate_limit_error" if mid_err["status"] == 429 else "api_error",
+                                    "code": mid_err["code"],
+                                    "message": mid_err["message"],
+                                }
+                                if mid_err.get("reason"):
+                                    err_obj["reason"] = mid_err["reason"]
+                                if mid_err.get("retry_after"):
+                                    err_obj["retry_after"] = mid_err["retry_after"]
+                                err_frame = f"data: {json.dumps({'error': err_obj}, ensure_ascii=False)}\n\n"
+                                if tap_client_frames is not None:
+                                    tap_client_frames.append(err_frame)
+                                try:
+                                    flush_out()
+                                    heartbeat.write(err_frame.encode("utf-8"))
+                                except Exception:
+                                    pass
+                                if mid_err["kind"] == "model_busy" and hasattr(account, "arm_model_cooldown"):
+                                    wait_s = mid_err.get("retry_after") or 30
+                                    account.arm_model_cooldown(model, time.time() + wait_s)
+                                wall = int((time.time() - t_start) * 1000)
+                                eff_ttft = first_ms if first_ms is not None else first_byte_ms
+                                record_error(
+                                    model, mid_err["status"], mid_err["message"],
+                                    elapsed_ms=wall, account=account.uid,
+                                    usage=last_usage, stream=True, ttft_ms=eff_ttft,
+                                    fp=fp, outcome=mid_err["kind"],
+                                    realm=realm, key=self._key_id(),
+                                )
+                                self._tap_capture(
+                                    body=base_body or {"model": model}, protocol="chat",
+                                    status=mid_err["status"], latency_ms=wall, first_token_ms=first_ms,
+                                    stream=True, error=mid_err["message"], upstream_source=upstream,
+                                    upstream_body=base_body,
+                                    text=(raw_tap.text() if raw_tap is not None else None),
+                                    client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                                    usage=last_usage,
+                                    mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                                    account=account, realm=realm,
+                                )
+                                return
                             tc_normalizer.normalize_chunk(maybe)
                             u = maybe.get("usage")
                             if u:

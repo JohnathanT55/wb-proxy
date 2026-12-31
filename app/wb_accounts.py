@@ -638,27 +638,116 @@ def is_free_cap_model(realm, model):
 EXPIRY_SENTINEL_DAYS = 730
 
 
-def deduction_end_text(acc):
-    """包的「抵扣截止时间」——积分到这个点就不能再抵扣，即作废时刻。
+RECURRING_MONTHLY_PACKAGE_CODES = frozenset({
+    "TCACA_code_008_cfWoLwvjU4",   # CN monthly package
+    "TCACA_code_035_ArVxJcGDsm",   # Global monthly package
+    "TCACA_code_037_WxOD3MpI2o",   # Global reward monthly package
+})
+_BILLING_TS_MIN = 1640995200.0  # 2022-01-01T00:00:00Z — filter sentinel placeholders like 1 / 1609459200 / 12345678901
+_BILLING_TS_MAX = 4102444800.0  # 2100-01-01T00:00:00Z
 
-    取上游的 DeductionEndTime（epoch 毫秒）。上游没给就返回空串，调用方
-    回退到 CycleEndTime。实测 Bonus Pack / 裂变包 / 体验版的 CycleEndTime
-    与 DeductionEndTime 完全一致，但免费包/体验版这类包的 CycleEndTime 只是
-    每月的计费周期边界，两者能差 8 年——所以到期要认这个字段。
+
+def _parse_billing_timestamp(raw):
+    """Parse upstream billing timestamp (epoch s/ms, ISO-8601 Z, or local YYYY-MM-DD HH:MM:SS).
+
+    Skips sentinel placeholders (e.g. '1', '0000000001', 12345678901, 1609459200)
+    and invalid calendar dates (e.g. '2026-02-29'). Returns ``(epoch_sec, local_str)``
+    or ``(None, "")``.
     """
-    raw = acc.get("DeductionEndTime")
-    if raw in (None, "", 0, "0"):
-        return ""
+    if raw in (None, "", 0, "0") or isinstance(raw, bool):
+        return None, ""
+    import datetime as _dt
+    ts = None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 1e11:
+            val /= 1000.0
+        ts = val
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None, ""
+        # Pure numeric string (epoch seconds or ms; reject 11-digit bogus placeholder like 12345678901)
+        if text.isdigit():
+            val = float(text)
+            if val > 1e11:
+                val /= 1000.0
+            ts = val
+        else:
+            norm = text.replace("T", " ")
+            if norm.endswith(("Z", "z")):
+                try:
+                    dt_obj = _dt.datetime.strptime(norm[:-1][:19], "%Y-%m-%d %H:%M:%S")
+                    ts = dt_obj.replace(tzinfo=_dt.timezone.utc).timestamp()
+                except ValueError:
+                    return None, ""
+            else:
+                # Strict calendar validation via datetime.strptime (rejects 2026-02-29)
+                for fmt, sl in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d", 10)):
+                    try:
+                        dt_obj = _dt.datetime.strptime(norm[:sl], fmt)
+                        ts = time.mktime(dt_obj.timetuple())
+                        break
+                    except ValueError:
+                        continue
+                if ts is None:
+                    return None, ""
+    if ts is None or ts < _BILLING_TS_MIN or ts > _BILLING_TS_MAX:
+        return None, ""
     try:
-        stamp = float(raw)
-    except (TypeError, ValueError):
-        return ""
-    if stamp > 1e11:
-        stamp /= 1000.0
-    try:
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
+        return float(ts), time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     except (OSError, ValueError):
-        return ""
+        return None, ""
+
+
+def _resolve_package_expiry(acc, pkg_code=""):
+    """Resolve package expiry timestamp & string across recurring monthly vs one-time packs.
+
+    - Recurring monthly packs (CN/Global monthly & reward monthly) expire at `CycleEndTime`
+      (capped by `DeductionEndTime` if earlier); missing/placeholder `CycleEndTime` stays
+      unknown instead of falling back to an 8-year `DeductionEndTime`.
+    - One-time bonus/checkin/free/addon packs prefer `DeductionEndTime` over `CycleEndTime`.
+    - Checks `SlicePeriodUsageDetails[0]` when outer fields are absent or sentinel placeholders.
+    """
+    period = {}
+    details = acc.get("SlicePeriodUsageDetails")
+    if isinstance(details, list) and details and isinstance(details[0], dict):
+        period = details[0]
+
+    def _pick(*keys):
+        for k in keys:
+            ts, txt = _parse_billing_timestamp(acc.get(k))
+            if ts is not None:
+                return ts, txt
+            ts2, txt2 = _parse_billing_timestamp(period.get(k))
+            if ts2 is not None:
+                return ts2, txt2
+        return None, ""
+
+    cyc_ts, cyc_txt = _pick("CycleEndTime")
+    ded_ts, ded_txt = _pick("DeductionEndTime")
+    exp_ts, exp_txt = _pick("ExpiredTime")
+
+    if pkg_code in RECURRING_MONTHLY_PACKAGE_CODES:
+        if cyc_ts is None:
+            return None, ""
+        if ded_ts is not None and ded_ts < cyc_ts:
+            return ded_ts, ded_txt
+        return cyc_ts, cyc_txt
+
+    if ded_ts is not None:
+        return ded_ts, ded_txt
+    if cyc_ts is not None:
+        return cyc_ts, cyc_txt
+    if exp_ts is not None:
+        return exp_ts, exp_txt
+    return None, ""
+
+
+def deduction_end_text(acc):
+    """包的「抵扣截止时间」——积分到这个点就不能再抵扣，即作废时刻。"""
+    _, txt = _parse_billing_timestamp(acc.get("DeductionEndTime"))
+    return txt
 
 
 def realm_evidence(token, domain=None):
@@ -1415,6 +1504,12 @@ class Account(object):
         return self._throttle_snapshot(time.time())[2]
 
     def public(self):
+        if getattr(self, "_access_expired_hint", False):
+            if not refresh:
+                return bool(self.refresh_token)
+            if self.refresh_token:
+                return self.refresh()
+            return False
         exp = self.expires_at or jwt_exp(self.access_token)
         now = time.time()
         is_token_expired = bool(getattr(self, "token_expired", False) or (exp and exp <= now) or not self.access_token)
@@ -2024,6 +2119,12 @@ class Account(object):
             return "今日积分额度用尽"
         if self.model_token_limit_blocked(model):
             return "该模型今日额度用尽"
+        if getattr(self, "_access_expired_hint", False):
+            if not refresh:
+                return bool(self.refresh_token)
+            if self.refresh_token:
+                return self.refresh()
+            return False
         exp = self.expires_at or jwt_exp(self.access_token)
         if exp and exp - now <= 120:
             return "凭证已过期"
@@ -2072,6 +2173,12 @@ class Account(object):
         # One model out of budget does not take the account with it: only
         # that model is refused here.
         if self.model_token_limit_blocked(model):
+            return False
+        if getattr(self, "_access_expired_hint", False):
+            if not refresh:
+                return bool(self.refresh_token)
+            if self.refresh_token:
+                return self.refresh()
             return False
         exp = self.expires_at or jwt_exp(self.access_token)
         if not exp:
@@ -2396,11 +2503,30 @@ class Account(object):
             self._set_last_error("refresh returned no token (rt=%s, %s)" % (rt_fp, payload.get("msg")))
             self._record_risk_event("refresh_empty", "critical", "Token 刷新未返回凭证，需重新登录", detail="rt=%s %s" % (rt_fp, payload.get("msg") or ""))
             return False
+        now_ts = time.time()
+        old_exp = self.expires_at or jwt_exp(self.access_token) or 0
+        new_exp = jwt_exp(token) or 0
+        echoed_expired = (
+            token == self.access_token
+            and (getattr(self, "_access_expired_hint", False) or (0 < old_exp <= now_ts))
+            and (new_exp <= now_ts or (old_exp and new_exp == old_exp))
+        )
+        if echoed_expired:
+            # HTTP 200 echoed the same expired AT: persist any rotated RT but do NOT treat session as recovered.
+            rotated_rt = data.get("refreshToken")
+            if rotated_rt and rotated_rt != self.refresh_token:
+                self.refresh_token = rotated_rt
+                if self.path and os.path.exists(os.path.dirname(self.path)):
+                    self.save(os.path.dirname(self.path))
+            self._access_expired_hint = True
+            self._set_last_error("refresh echoed expired token (rt=%s); retry later" % rt_fp)
+            return False
         self.access_token = token
         self.refresh_token = data.get("refreshToken") or self.refresh_token
-        self.expires_at = jwt_exp(token) or self.expires_at
-        self.last_refresh_at = time.time()
+        self.expires_at = new_exp or self.expires_at
+        self.last_refresh_at = now_ts
         self.token_expired = False
+        self._access_expired_hint = False
         self._credits_401_streak = 0
         if isinstance(self.credits, dict) and self.credits.get("need_relogin"):
             self.credits.pop("need_relogin", None)
@@ -2410,6 +2536,12 @@ class Account(object):
         if self.path and os.path.exists(os.path.dirname(self.path)):
             self.save(os.path.dirname(self.path))
         return True
+
+    def note_access_expired(self):
+        """Mark access token as server-expired so the next use triggers refresh before giving up."""
+        self._access_expired_hint = True
+        if not self.refresh_token:
+            self.token_expired = True
 
     def task_active(self):
         """Whether scheduled / manual tasks may touch this account.
@@ -3294,11 +3426,17 @@ class Account(object):
         size = _val("CycleCapacitySizePrecise", "CycleCapacitySize", "CapacitySizePrecise", "CapacitySize")
         remain = _val("CycleCapacityRemainPrecise", "CycleCapacityRemain", "CapacityRemainPrecise", "CapacityRemain")
         used = _val("CycleCapacityUsedPrecise", "CycleCapacityUsed", "CapacityUsedPrecise", "CapacityUsed")
+        frozen = _val("CycleCapacityFrozenPrecise", "CycleFrozenCapacityPrecise",
+                      "CycleCapacityFrozen", "CycleFrozenCapacity",
+                      "CapacityFrozenPrecise", "FrozenCapacityPrecise", "FrozenCapacity")
 
         if size > 0 and used <= 0 and remain <= size:
-            used = max(0.0, size - remain)
+            used = max(0.0, size - remain - frozen)
         elif size > 0 and remain <= 0 and used < size:
-            remain = max(0.0, size - used)
+            remain = max(0.0, size - used - frozen)
+        # Deduct frozen at most once when remain + used still equals total size.
+        if frozen > 0 and size > 0 and abs((remain + used) - size) < 0.05:
+            remain = max(0.0, remain - frozen)
 
         # 提取发放原因（如“官方活动发放”、“拉新奖励”等）
         grant_reason = ""
@@ -3319,26 +3457,19 @@ class Account(object):
             except Exception:
                 create_time = str(raw_create)
 
-        end_time_str = acc.get("CycleEndTime") or acc.get("ExpiredTime") or ""
-        # 到期认「抵扣截止时间」而不是「周期结束时间」：周期结束只是计费周期
-        # 的边界，积分未必跟着作废。免费包/体验版这两个字段能差 8 年，只认
-        # CycleEndTime 会让这类账号每到月底都被误判成「即将到期」。
-        expire_time_str = deduction_end_text(acc) or end_time_str
+        _, cyc_end_txt = _parse_billing_timestamp(acc.get("CycleEndTime") or acc.get("ExpiredTime"))
+        end_time_str = cyc_end_txt or str(acc.get("CycleEndTime") or acc.get("ExpiredTime") or "")
+        end_ts, expire_time_str = _resolve_package_expiry(acc, pkg_code=pkg_code)
         days_left = None
         is_expired = False
         no_expiry = False
-        if expire_time_str:
-            try:
-                clean_time = expire_time_str.replace("T", " ")[:19]
-                end_ts = time.mktime(time.strptime(clean_time, "%Y-%m-%d %H:%M:%S"))
-                diff_sec = end_ts - time.time()
-                if diff_sec > EXPIRY_SENTINEL_DAYS * 86400.0:
-                    no_expiry = True
-                else:
-                    days_left = round(diff_sec / 86400.0, 1)
-                    is_expired = diff_sec < 0
-            except Exception:
-                pass
+        if end_ts is not None:
+            diff_sec = end_ts - time.time()
+            if diff_sec > EXPIRY_SENTINEL_DAYS * 86400.0:
+                no_expiry = True
+            else:
+                days_left = round(diff_sec / 86400.0, 1)
+                is_expired = diff_sec < 0
 
         in_usage = bool(acc.get("InUsage"))
         if not in_usage and not is_expired and remain > 0 and used > 0:
@@ -3355,6 +3486,7 @@ class Account(object):
             "create_time": create_time,
             "remain": round(remain, 2),
             "used": round(used, 2),
+            "frozen": round(frozen, 2),
             "size": round(size, 2),
             "unit": acc.get("CapacityUnit") or "credits",
             "in_usage": in_usage,
@@ -3532,17 +3664,37 @@ class Account(object):
             if is_credit_unit(sp.get("CapacityUnit"))
             and (sp.get("PackageCode") or "") not in non_credit_codes
         ]
-        sum_size = sum(float(sp.get("CycleTotalCapacity") or 0) for sp in credit_summary_pkgs)
-        sum_used = sum(float(sp.get("CycleUsedCapacity") or 0) for sp in credit_summary_pkgs)
-        sum_remain = sum(float(sp.get("CycleRemainCapacity") or 0) for sp in credit_summary_pkgs)
+
+        def _sp_num(sp, *keys):
+            for k in keys:
+                v = sp.get(k)
+                if v is not None and v != "":
+                    try:
+                        return float(v)
+                    except (ValueError, TypeError):
+                        pass
+            return 0.0
+
+        sum_size = sum(_sp_num(sp, "CycleTotalCapacityPrecise", "CycleTotalCapacity") for sp in credit_summary_pkgs)
+        sum_used = sum(_sp_num(sp, "CycleUsedCapacityPrecise", "CycleUsedCapacity") for sp in credit_summary_pkgs)
+        sum_remain = sum(_sp_num(sp, "CycleRemainCapacityPrecise", "CycleRemainCapacity") for sp in credit_summary_pkgs)
+        sum_frozen = sum(
+            _sp_num(sp, "CycleFrozenCapacityPrecise", "CycleFrozenCapacity", "FrozenCapacityPrecise", "FrozenCapacity")
+            for sp in credit_summary_pkgs
+        )
+        tot_frozen = sum(float(p.get("frozen") or 0) for p in packages)
         if sum_size > 0:
-            tot_size, tot_used, tot_remain = sum_size, sum_used, sum_remain
+            # Deduct frozen at most once if summary remain still includes frozen credits.
+            if sum_frozen > 0 and abs((sum_remain + sum_used) - sum_size) < 0.05:
+                sum_remain = max(0.0, sum_remain - sum_frozen)
+            tot_size, tot_used, tot_remain, tot_frozen = sum_size, sum_used, sum_remain, sum_frozen
         elif summary_pkgs and not credit_summary_pkgs and not packages:
-            tot_size, tot_used, tot_remain = 0.0, 0.0, 0.0
+            tot_size, tot_used, tot_remain, tot_frozen = 0.0, 0.0, 0.0, 0.0
 
         tot_remain = round(tot_remain, 2)
         tot_used = round(tot_used, 2)
         tot_size = round(tot_size, 2)
+        tot_frozen = round(tot_frozen, 2)
 
         # 排序：使用中优先 -> 未过期中按到期时间升序 -> 已过期排最后
         def _pkg_sort_key(p):
@@ -3560,6 +3712,7 @@ class Account(object):
         self.credits = {
             "remain": tot_remain,
             "used": tot_used,
+            "frozen": tot_frozen,
             "size": tot_size,
             "used_percent": f"{(tot_used / tot_size * 100):.1f}%" if tot_size > 0 else "0.0%",
             "remain_percent": f"{(tot_remain / tot_size * 100):.1f}%" if tot_size > 0 else "100.0%",
@@ -4123,6 +4276,7 @@ class Account(object):
             self.last_error_detail = ""
             self.cooldown_until = 0.0
             self.token_expired = False
+            self._access_expired_hint = False
             self._credits_401_streak = 0
             if isinstance(self.credits, dict) and self.credits.get("need_relogin"):
                 self.credits.pop("need_relogin", None)
