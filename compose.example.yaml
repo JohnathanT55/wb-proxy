@@ -1,11 +1,10 @@
 services:
   wb-proxy:
-    image: wb-proxy-local:latest
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        WB_VERSION: 2.1.3-local
+    image: ghcr.io/johnathant55/wb-proxy:latest
+    # 如需本地源码构建，请取消下方注释并执行 docker compose up -d --build
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: wb-proxy
     restart: unless-stopped
     ports:
