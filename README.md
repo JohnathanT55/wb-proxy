@@ -67,30 +67,41 @@
 
 ## 快速开始（Docker Compose，推荐）
 
-只需具备一台安装了 Docker 的电脑、NAS（如 Unraid、群晖、飞牛等）或 Linux 服务器。
+只需具备一台安装了 Docker 的电脑、NAS（如 Unraid、群晖、飞牛等）或 Linux 服务器。项目已通过 GitHub Actions 自动发布预构建镜像 `ghcr.io/johnathant55/wb-proxy:latest`，普通用户直接拉取即可运行，无需克隆仓库或本地构建。
 
-### 第一步：拉取代码并准备配置文件
+### 第一步：下载示例配置文件
+
+新建目录并下载 [compose.example.yaml](compose.example.yaml) 保存为 `compose.yaml`（如果使用 Unraid、群晖、飞牛等 NAS 的图形界面，也可以直接复制仓库里的 `compose.example.yaml` 内容）：
 
 ```bash
-git clone https://github.com/JohnathanT55/wb-proxy.git
-cd wb-proxy
-cp compose.example.yaml compose.yaml
+mkdir -p wb-proxy && cd wb-proxy
+curl -fsSL https://raw.githubusercontent.com/JohnathanT55/wb-proxy/main/compose.example.yaml -o compose.yaml
 ```
 
 ### 第二步：修改你的访问密钥（API Key）
 
-用文本编辑器打开 `compose.yaml`，把 `API_KEY` 里的占位内容改成你自己设的一串复杂随机字符（以后 AI 客户端连进来都要填它）：
+用文本编辑器打开 `compose.yaml`，把 `API_KEY` 里的占位内容改成你自己设的一串复杂随机字符（以后 AI 客户端连进来都要填它）；如果希望首次启动就直接指定网页后台密码，也可以顺手取消 `PANEL_PASSWORD` 的注释：
 
 ```yaml
-environment:
-  API_KEY: "换成你自己的随机密钥"
-  TZ: "Asia/Shanghai"
+services:
+  wb-proxy:
+    image: ghcr.io/johnathant55/wb-proxy:latest
+    environment:
+      API_KEY: "换成你自己的随机密钥"
+      # PANEL_PASSWORD: "首次启动自定义管理员密码"
+      TZ: "Asia/Shanghai"
 ```
 
-### 第三步：一键构建并启动
+### 第三步：拉取预构建镜像并启动
 
 ```bash
-docker compose up -d --build
+docker compose up -d
+```
+
+以后想升级到最新版镜像，只需在同目录执行：
+
+```bash
+docker compose pull && docker compose up -d
 ```
 
 启动完成后，验证服务是否正常运行：
@@ -101,10 +112,12 @@ curl http://127.0.0.1:8788/health
 
 看到返回 `"ok": true` 就说明启动成功了。
 
+> **如需本地源码构建（可选）**：仅在自己修改了源码时才需要。可执行 `git clone https://github.com/JohnathanT55/wb-proxy.git && cd wb-proxy && cp compose.example.yaml compose.yaml`，取消 `compose.yaml` 里 `build:` 段的注释，然后运行 `docker compose up -d --build`。
+
 ### 第四步：打开网页后台并添加账号
 
 1. 在浏览器访问：`http://你的服务器IP:8788/`
-2. 首次登录网页后台的默认密码为 `admin`，**进入后请立刻在「设置」里修改管理员密码**。
+2. 如果未通过 `PANEL_PASSWORD` 指定初始密码，首次登录网页后台的默认密码为 `admin`，**进入后请立刻在「设置」里修改管理员密码**。
 3. 在「账号」页面点击添加账号，扫码登录即可自动加入可用池。
 
 ---
@@ -131,6 +144,7 @@ curl http://127.0.0.1:8788/health
 | --- | --- | --- |
 | `PORT` | `8788` | 网页后台和 API 共用的端口号 |
 | `API_KEY` | *(留空自动生成)* | 外部客户端访问接口用的主密钥 |
+| `PANEL_PASSWORD` | `admin` | 首次启动时初始化网页后台管理员密码（可选） |
 | `TZ` | `Asia/Shanghai` | 时区设置，影响每日签到和统计分界时间 |
 | `WB_UPDATE_REPO` | `JohnathanT55/wb-proxy` | 面板检查新版本时查询的 GitHub 仓库 |
 | `WB_STREAM_IDLE_TIMEOUT` | `120` | 流式回复卡住多少秒没有新内容就自动断开重来 |

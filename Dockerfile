@@ -1,11 +1,10 @@
 FROM python:3.11.18-alpine
 
-ARG WB_VERSION=2.2.2
+ARG WB_VERSION=2.3.0
 
 ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     PORT=8788 \
-    API_KEY= \
     TZ=Asia/Shanghai \
     WB_VERSION=${WB_VERSION}
 

@@ -38,10 +38,18 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node.js for dashboard syntax check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install dependencies and run unit tests
         run: |
           pip install --no-cache-dir -r requirements.txt
           python3 -m unittest discover -s tests -v
+
+      - name: Run public hygiene and syntax checks
+        run: python3 scripts/check_public_hygiene.py
 
       - name: Extract WB_VERSION from app/wb_proxy.py
         id: ver

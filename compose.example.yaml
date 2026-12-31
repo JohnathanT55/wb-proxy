@@ -14,6 +14,8 @@ services:
       PORT: "8788"
       TZ: "Asia/Shanghai"
       API_KEY: "${WB_API_KEY:-change-me-to-a-strong-random-key}"
+      # 首次启动初始化面板管理员密码（可选，留空默认 admin）
+      # PANEL_PASSWORD: "change-me-on-first-boot"
       WB_UPDATE_REPO: "JohnathanT55/wb-proxy"
     volumes:
       - ./data/accounts:/app/accounts
