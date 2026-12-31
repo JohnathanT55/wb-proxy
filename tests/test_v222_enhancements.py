@@ -150,6 +150,63 @@ class TestBillingCycleAndFrozenCredits(unittest.TestCase):
         })
         self.assertEqual(parsed_b["remain"], 374.5)
 
+    def test_fetch_credits_fallback_exposes_top_level_frozen_sum(self):
+        acc = wb_accounts.Account({
+            "uid": "u-intl-1",
+            "accessToken": _fake_jwt("u-intl-1", exp=int(time.time()) + 3600),
+            "realm": "intl",
+        })
+        mock_resp = {
+            "data": {
+                "Response": {
+                    "Data": {
+                        "Accounts": [
+                            {
+                                "PackageName": "Global Monthly",
+                                "PackageCode": "TCACA_code_035_ArVxJcGDsm",
+                                "CapacityUnit": "credit",
+                                "CycleCapacitySizePrecise": "500.00",
+                                "CycleCapacityUsedPrecise": "100.00",
+                                "CycleCapacityRemainPrecise": "400.00",
+                                "CycleFrozenCapacityPrecise": "12.35",
+                            },
+                            {
+                                "PackageName": "Global Bonus",
+                                "PackageCode": "TCACA_code_037_WxOD3MpI2o",
+                                "CapacityUnit": "credits",
+                                "CycleCapacitySizePrecise": "200.00",
+                                "CycleCapacityUsedPrecise": "50.00",
+                                "CycleCapacityRemainPrecise": "142.35",
+                                "CycleFrozenCapacityPrecise": "7.65",
+                            },
+                            {
+                                "PackageName": "Non-Credit Point Pack",
+                                "PackageCode": "TCACA_point_pack",
+                                "CapacityUnit": "point",
+                                "CycleCapacitySizePrecise": "1000.00",
+                                "CycleCapacityUsedPrecise": "0.00",
+                                "CycleCapacityRemainPrecise": "1000.00",
+                                "CycleFrozenCapacityPrecise": "99.00",
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+        with mock.patch.object(wb_accounts, "http_json", return_value=mock_resp):
+            res = acc._fetch_credits_fallback()
+
+        self.assertTrue(res["ok"])
+        credits = res["credits"]
+        self.assertIn("frozen", credits)
+        expected_frozen = round(sum(p["frozen"] for p in credits["packages"]), 2)
+        self.assertEqual(credits["frozen"], 20.0)
+        self.assertEqual(credits["frozen"], expected_frozen)
+        self.assertEqual(len(credits["packages"]), 2)
+        self.assertEqual(credits["size"], 700.0)
+        self.assertEqual(credits["used"], 150.0)
+        self.assertEqual(credits["remain"], 530.0)
+
 
 class TestMidstreamErrorsAndTokenRecovery(unittest.TestCase):
     def test_midstream_channel_rejection_does_not_cooldown_or_complete(self):

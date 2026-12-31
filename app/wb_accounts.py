@@ -3792,6 +3792,7 @@ class Account(object):
         tot_remain = round(sum(p["remain"] for p in packages), 2)
         tot_used = round(sum(p["used"] for p in packages), 2)
         tot_size = round(sum(p["size"] for p in packages), 2)
+        tot_frozen = round(sum(float(p.get("frozen") or 0) for p in packages), 2)
 
         def _pkg_sort_key(p):
             in_use_score = 0 if p.get("in_usage") else 1
@@ -3808,6 +3809,7 @@ class Account(object):
         self.credits = {
             "remain": tot_remain,
             "used": tot_used,
+            "frozen": tot_frozen,
             "size": tot_size,
             "used_percent": f"{(tot_used / tot_size * 100):.1f}%" if tot_size > 0 else "0.0%",
             "remain_percent": f"{(tot_remain / tot_size * 100):.1f}%" if tot_size > 0 else "100.0%",
