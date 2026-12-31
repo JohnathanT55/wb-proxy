@@ -195,6 +195,14 @@ def normalize_config(raw, existing=None):
         ),
         "target_id": str(src_bot.get("target_id", prev_bot.get("target_id", "")) or "").strip(),
     }
+
+    # Optional unified notification channels (telegram / bark / webhook)
+    if any(k in src or k in prev for k in ("telegram", "bark", "webhook")):
+        import wb_notify
+        notify_norm = wb_notify.normalize_config(src, existing=prev)
+        for ch in ("telegram", "bark", "webhook"):
+            if ch in src or ch in prev:
+                out[ch] = notify_norm[ch]
     return out
 
 
@@ -219,6 +227,12 @@ def public_config(cfg):
     out["llm"] = llm
     out["smtp"] = smtp
     out["astrbot"] = bot
+    if "telegram" in full or "bark" in full or "webhook" in full:
+        import wb_notify
+        pub_notify = wb_notify.public_config(full)
+        for ch in ("telegram", "bark", "webhook"):
+            if ch in full:
+                out[ch] = pub_notify[ch]
     return out
 
 
@@ -551,65 +565,28 @@ def analyze_diff(target_url, diff_info, llm_config=None, llm_poster=None):
 # ---------------------------------------------------------------- Notifications
 
 def send_notifications(title, severity, message, config, smtp_factory=None, http_poster=None):
-    """Send Watchdog alerts via configured SMTP and/or QQ AstrBot webhook."""
+    """Send Watchdog alerts via configured SMTP, AstrBot, and optional Telegram/Bark/Webhook."""
+    import wb_notify
+
     cfg = normalize_config(config, existing=config)
-    sent = {}
-
-    smtp_cfg = cfg["smtp"]
-    if smtp_cfg.get("enabled") and smtp_cfg.get("host") and smtp_cfg.get("to_addr"):
-        try:
-            msg = EmailMessage()
-            msg["Subject"] = f"[wb-proxy][{severity.upper()}] {title}"
-            msg["From"] = smtp_cfg.get("from_addr") or smtp_cfg.get("username") or "wb-proxy@local"
-            msg["To"] = smtp_cfg["to_addr"]
-            msg.set_content(message)
-            if smtp_factory is not None:
-                client = smtp_factory(smtp_cfg)
-            elif smtp_cfg.get("use_ssl"):
-                client = smtplib.SMTP_SSL(smtp_cfg["host"], smtp_cfg["port"], timeout=15)
-            else:
-                client = smtplib.SMTP(smtp_cfg["host"], smtp_cfg["port"], timeout=15)
-            with client:
-                if not smtp_cfg.get("use_ssl") and smtp_cfg.get("starttls"):
-                    client.starttls()
-                if smtp_cfg.get("username") and smtp_cfg.get("password"):
-                    client.login(smtp_cfg["username"], smtp_cfg["password"])
-                client.send_message(msg)
-            sent["smtp"] = {"ok": True}
-        except Exception as exc:
-            sent["smtp"] = {"ok": False, "error": str(exc)[:200]}
-
-    bot_cfg = cfg["astrbot"]
-    if bot_cfg.get("enabled") and bot_cfg.get("webhook_url"):
-        try:
-            parsed = urllib.parse.urlparse(bot_cfg["webhook_url"])
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError("invalid AstrBot webhook URL scheme")
-            body = {
-                "title": title,
-                "severity": severity,
-                "message": message,
-                "target_id": bot_cfg.get("target_id") or "",
-            }
-            headers = {"Content-Type": "application/json"}
-            if bot_cfg.get("token"):
-                headers["Authorization"] = f"Bearer {bot_cfg['token']}"
-            if http_poster is not None:
-                http_poster(bot_cfg["webhook_url"], body, headers, 15)
-            else:
-                req = urllib.request.Request(
-                    bot_cfg["webhook_url"],
-                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    resp.read(4096)
-            sent["astrbot"] = {"ok": True}
-        except Exception as exc:
-            sent["astrbot"] = {"ok": False, "error": str(exc)[:200]}
-
-    return sent
+    notify_cfg = {
+        "smtp": cfg["smtp"],
+        "astrbot": cfg["astrbot"],
+    }
+    raw = config if isinstance(config, dict) else {}
+    for ch in ("telegram", "bark", "webhook"):
+        if ch in raw and isinstance(raw[ch], dict):
+            notify_cfg[ch] = raw[ch]
+        elif ch in cfg and isinstance(cfg[ch], dict):
+            notify_cfg[ch] = cfg[ch]
+    return wb_notify.send_alert(
+        title,
+        severity,
+        message,
+        notify_cfg,
+        smtp_factory=smtp_factory,
+        http_poster=http_poster,
+    )
 
 
 # ---------------------------------------------------------------- Persistence & Runner

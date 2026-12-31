@@ -236,6 +236,8 @@ class Scheduler:
             self._run_quota_scans()
             # 用量日志体积/年龄治理：定期检查轮转、压缩归档与过期归档清理。
             self._maybe_rotate_usage_log()
+            # 每日健康简报：按 notify_config.daily_digest 设定时分每日推送一次。
+            self._maybe_send_daily_digest()
             self._stop_event.wait(self._next_wait())
 
     def _run_window_probes(self):
@@ -806,6 +808,24 @@ class Scheduler:
             return res
         except Exception as exc:
             self.log(f"上游改版监控检查异常: {exc}")
+            return None
+
+    def _maybe_send_daily_digest(self, now=None):
+        """检查并触发每日健康简报，异常完全隔离不影响主巡检循环。"""
+        directory = getattr(self.pool, "dir", "") or ""
+        if not directory:
+            return None
+        try:
+            import wb_notify
+            usage_dir = self._usage_dir()
+            res = wb_notify.maybe_send_daily_digest(
+                self.pool, directory, usage_dir, now=now
+            )
+            if isinstance(res, dict) and res.get("sent"):
+                self.log(f"每日健康简报已发送 ({res.get('date') or ''})")
+            return res
+        except Exception as exc:
+            self.log(f"每日健康简报检查异常: {exc}")
             return None
 
     def _daily_activity_on(self):
