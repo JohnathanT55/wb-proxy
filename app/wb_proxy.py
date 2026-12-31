@@ -98,10 +98,57 @@ import wb_webprompts
 import wb_tiers
 import wb_upstream_pool
 import wb_webtools
+try:
+    import wb_notify
+except ImportError:
+    wb_notify = None
 
-BASE_VERSION = "2.2.2"
+BASE_VERSION = "2.3.0"
 _VERSION_ENV_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$")
 LARGE_BODY_GZIP_THRESHOLD = 65536
+
+
+def _get_notify_module():
+    """Return wb_notify lazily so proxy-core stays decoupled when absent."""
+    if wb_notify is not None:
+        return wb_notify
+    try:
+        import wb_notify as mod
+        return mod
+    except ImportError:
+        return None
+
+
+def _mask_api_key(key):
+    """Mask an API key for safe display in logs and startup banners."""
+    raw = str(key or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > 16:
+        return raw[:10] + "***" + raw[-4:]
+    return "***"
+
+
+def _accepts_gzip(accept_encoding):
+    """Return True when the HTTP Accept-Encoding header permits gzip."""
+    header = str(accept_encoding or "").lower()
+    if "gzip" not in header:
+        return False
+    for part in header.split(","):
+        tokens = [t.strip() for t in part.split(";") if t.strip()]
+        if not tokens:
+            continue
+        if tokens[0] != "gzip":
+            continue
+        q_val = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:].strip())
+                except ValueError:
+                    q_val = 1.0
+        return q_val > 0.0
+    return False
 
 
 def _resolve_running_version():
@@ -19652,6 +19699,382 @@ def probe_account(account, model=None, timeout=30):
         row["fails"] = int(account.fails)
         return row
 
+
+_PROBE_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-+/=]+|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*)"
+)
+
+
+def _sanitize_probe_error(text):
+    clean = _PROBE_SECRET_RE.sub("[REDACTED]", str(text or "").strip())
+    return clean[:200]
+
+
+def _probe_model_account(account, model, timeout=25):
+    """Run a single minimal probe chat ('ping', max_tokens=8) against one account."""
+    logical_model = str(model or "").strip() or TEST_MODEL_DEFAULT
+    upstream_model = intl_model_alias(logical_model, account.realm)
+    acc_prefix = (getattr(account, "uid", "") or "")[:8]
+    chat_url = account.chat_base_url() + CHAT_PATH
+    test_body = {
+        "model": upstream_model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 8,
+        "stream": False,
+    }
+    probe_body = build_upstream_body(test_body)
+    cli_identity = account.is_cli_identity()
+    vscode_identity = account.product == wb_identity.PRODUCT_VSCODE
+    if cli_identity:
+        probe_body = {k: v for k, v in probe_body.items()
+                      if k not in wb_identity.CLI_BODY_DROP_FIELDS}
+        probe_body["cache_retention"] = wb_identity.CLI_CACHE_RETENTION
+    body = encode_upstream_body(probe_body)
+    if cli_identity or vscode_identity:
+        body = wb_identity.gzip_body(body)
+    probe_headers = account.headers(purpose="chat", model=upstream_model)
+    if cli_identity or vscode_identity:
+        probe_headers["Content-Encoding"] = wb_identity.REQUEST_CONTENT_ENCODING
+    req = urllib.request.Request(chat_url, data=body, method="POST",
+                                 headers=probe_headers)
+    req.wb_exact_headers = list(probe_headers.items())
+    t0 = time.monotonic()
+    ttfb_ms = None
+    ttft_ms = None
+    try:
+        with wb_accounts.urlopen(req, timeout=timeout, proxy=account.proxy) as resp:
+            ttfb_ms = max(0, int((time.monotonic() - t0) * 1000))
+            http_status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or 200)
+            for line in iter_sse_lines(resp):
+                data = strip_data_prefix(
+                    line.decode("utf-8", "replace") if isinstance(line, (bytes, bytearray)) else str(line)
+                )
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except Exception:
+                    continue
+                if isinstance(chunk, dict):
+                    mid_err = classify_midstream_error(chunk)
+                    if mid_err is not None:
+                        elapsed_ms = max(ttfb_ms, int((time.monotonic() - t0) * 1000))
+                        if mid_err.get("kind") == "model_busy" and hasattr(account, "arm_model_cooldown"):
+                            wait_s = mid_err.get("retry_after") or 30
+                            account.arm_model_cooldown(logical_model, time.time() + wait_s)
+                        return {
+                            "ok": False,
+                            "model": logical_model,
+                            "realm": account.realm,
+                            "account": acc_prefix,
+                            "status": int(mid_err.get("status") or 502),
+                            "ttfb_ms": ttfb_ms,
+                            "ttft_ms": ttft_ms,
+                            "elapsed_ms": elapsed_ms,
+                            "error_kind": mid_err.get("kind") or "stream_error",
+                            "error": _sanitize_probe_error(mid_err.get("message") or "upstream error"),
+                        }
+                    if ttft_ms is None and chunk.get("choices"):
+                        ttft_ms = max(ttfb_ms, int((time.monotonic() - t0) * 1000))
+            elapsed_ms = max(ttfb_ms, int((time.monotonic() - t0) * 1000))
+            if ttft_ms is None:
+                ttft_ms = elapsed_ms
+            account.note_success(model=upstream_model)
+            return {
+                "ok": True,
+                "model": logical_model,
+                "realm": account.realm,
+                "account": acc_prefix,
+                "status": http_status,
+                "ttfb_ms": ttfb_ms,
+                "ttft_ms": ttft_ms,
+                "elapsed_ms": elapsed_ms,
+                "error_kind": None,
+                "error": "",
+            }
+    except urllib.error.HTTPError as exc:
+        elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+        try:
+            detail = read_http_error(exc, 400).decode("utf-8", "replace")
+        except Exception:
+            detail = str(exc)
+        code = int(getattr(exc, "code", 502) or 502)
+        if looks_like_local_network(exc):
+            err_kind = "network"
+        elif code == 401:
+            err_kind = "auth"
+        elif code == 402:
+            err_kind = "no_credit"
+        elif code == 403 and restriction_is_account_level(detail):
+            err_kind = "restricted"
+        elif code == 403:
+            err_kind = "forbidden"
+        elif code == 400 and is_channel_rejection(400, detail):
+            err_kind = "channel_check_rejected"
+        elif code == 429:
+            err_kind = "model_busy" if "14003" in detail else "rate_limit"
+        elif code >= 500:
+            err_kind = "upstream_5xx"
+        else:
+            err_kind = "http_error"
+        return {
+            "ok": False,
+            "model": logical_model,
+            "realm": account.realm,
+            "account": acc_prefix,
+            "status": code,
+            "ttfb_ms": elapsed_ms,
+            "ttft_ms": None,
+            "elapsed_ms": elapsed_ms,
+            "error_kind": err_kind,
+            "error": _sanitize_probe_error(wb_accounts.http_error_message(exc, detail, 150)),
+        }
+    except Exception as exc:
+        elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            err_kind = "timeout"
+        elif looks_like_local_network(exc):
+            err_kind = "network"
+        else:
+            err_kind = "error"
+        return {
+            "ok": False,
+            "model": logical_model,
+            "realm": account.realm,
+            "account": acc_prefix,
+            "status": 502,
+            "ttfb_ms": ttfb_ms,
+            "ttft_ms": None,
+            "elapsed_ms": elapsed_ms,
+            "error_kind": err_kind,
+            "error": _sanitize_probe_error(f"{type(exc).__name__}: {exc}"),
+        }
+
+
+def probe_model_endpoint(model=None, realm="auto", timeout=25):
+    """Select an eligible account for model/realm and run a single lightweight probe."""
+    logical_model = str(model or "").strip() or TEST_MODEL_DEFAULT
+    req_realm = str(realm or "auto").strip().lower()
+    if req_realm not in ("", "auto", "cn", "intl"):
+        raise ValueError("realm must be auto, cn, or intl")
+    if req_realm in ("cn", "intl"):
+        candidate_realms = [req_realm]
+    else:
+        primary = exclusive_realm(logical_model) or detect_model_realm(logical_model) or CURRENT_REALM
+        if primary not in ("cn", "intl"):
+            primary = "intl"
+        candidate_realms = [primary]
+        if not exclusive_realm(logical_model):
+            other = "cn" if primary == "intl" else "intl"
+            candidate_realms.append(other)
+
+    texts, _ = _ensure_pools()
+    accounts = list(POOL.accounts) if POOL is not None else []
+    selected = None
+    for cand_realm in candidate_realms:
+        realm_accs = [
+            a for a in accounts
+            if (getattr(a, "realm", "") or "").lower() == cand_realm
+            and (texts is None or texts.allows(a))
+        ]
+        ready_accs = [a for a in realm_accs if a.ready(model=logical_model, refresh=False)]
+        if ready_accs:
+            selected = ready_accs[0]
+            break
+        fallback_accs = [
+            a for a in realm_accs
+            if getattr(a, "enabled", False)
+            and not getattr(a, "account_banned", False)
+            and not getattr(a, "token_expired", False)
+            and getattr(a, "access_token", "")
+        ]
+        if fallback_accs:
+            selected = fallback_accs[0]
+            break
+
+    if selected is None:
+        return {
+            "ok": False,
+            "model": logical_model,
+            "realm": candidate_realms[0],
+            "account": "",
+            "status": 503,
+            "ttfb_ms": None,
+            "ttft_ms": None,
+            "elapsed_ms": 0,
+            "error_kind": "no_account",
+            "error": "no eligible account available in realm '%s'" % candidate_realms[0],
+        }
+    return _probe_model_account(selected, logical_model, timeout=timeout)
+
+
+def build_diagnostics_summary(pool=None, accounts_dir=None, usage_dir=None, now=None):
+    """Build a strictly sanitized diagnostics payload & copyable summary text.
+
+    Guaranteed to exclude UIDs, nicknames, emails, API keys, tokens, and prompts.
+    """
+    pool = POOL if pool is None else pool
+    acc_dir = accounts_dir or ACCOUNTS_DIR
+    u_dir = usage_dir or USAGE_DIR
+    now_ts = time.time() if now is None else float(now)
+    version = _resolve_running_version()
+
+    realms = {
+        "cn": {"total": 0, "ready": 0, "banned": 0, "need_relogin": 0},
+        "intl": {"total": 0, "ready": 0, "banned": 0, "need_relogin": 0},
+    }
+    if pool is not None:
+        for acc in list(getattr(pool, "accounts", []) or []):
+            r = str(getattr(acc, "realm", "") or "intl").strip().lower() or "intl"
+            bucket = realms.setdefault(r, {"total": 0, "ready": 0, "banned": 0, "need_relogin": 0})
+            bucket["total"] += 1
+            if getattr(acc, "account_banned", False):
+                bucket["banned"] += 1
+            tok = getattr(acc, "access_token", "") or ""
+            exp = getattr(acc, "expires_at", None) or (wb_accounts.jwt_exp(tok) if tok else None)
+            if getattr(acc, "token_expired", False) or not tok or (exp and exp <= now_ts):
+                bucket["need_relogin"] += 1
+            try:
+                if acc.ready(refresh=False):
+                    bucket["ready"] += 1
+            except Exception:
+                pass
+
+    cutoff = now_ts - 86400.0
+    usage_total = 0
+    outcomes = {}
+    error_codes = {}
+    usage_file = os.path.join(usage_dir, "usage.jsonl") if usage_dir else USAGE_LOG
+    if usage_file and os.path.exists(usage_file):
+        try:
+            with open(usage_file, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = row.get("at")
+                    if ts is None:
+                        ts = row.get("ts")
+                    try:
+                        ts_val = float(ts)
+                    except (TypeError, ValueError):
+                        continue
+                    if ts_val < cutoff:
+                        continue
+                    usage_total += 1
+                    is_err = bool(row.get("error"))
+                    raw_status = row.get("status")
+                    try:
+                        status_num = int(raw_status) if raw_status is not None else None
+                    except (TypeError, ValueError):
+                        status_num = None
+                    if status_num is not None and status_num >= 400:
+                        is_err = True
+                    outcome = str(row.get("outcome") or ("failed" if is_err else "completed")).strip() or "unknown"
+                    outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                    if is_err:
+                        code_key = str(status_num if status_num is not None else "unknown")
+                        error_codes[code_key] = error_codes.get(code_key, 0) + 1
+        except OSError:
+            pass
+
+    wd_cfg = wb_settings.watchdog_config(acc_dir)
+    tap_cfg = wb_tap.get_config(acc_dir)
+    tap_st = wb_tap.stats(usage_dir=u_dir) or {}
+    tap_size_mb = round(float(tap_st.get("size_bytes") or 0) / (1024 * 1024), 2)
+
+    concurrency_cfg = {
+        "max_concurrent_chat": MAX_CONCURRENT_CHAT,
+        "account_max_concurrent": wb_settings.account_max_concurrent(acc_dir),
+        "account_max_concurrent_cn": wb_settings.account_max_concurrent_cn(acc_dir),
+        "account_max_concurrent_intl": wb_settings.account_max_concurrent_intl(acc_dir),
+        "account_slot_wait_seconds": wb_settings.account_slot_wait_seconds(acc_dir),
+    }
+    cross_realm_cfg = {
+        "realm_fallback_enabled": bool(wb_settings.realm_fallback_enabled(acc_dir)),
+    }
+    watchdog_summary = {
+        "enabled": bool(wd_cfg.get("enabled")),
+        "interval_hours": wd_cfg.get("interval_hours"),
+        "target_count": len(wd_cfg.get("targets") or []),
+        "smtp_enabled": bool((wd_cfg.get("smtp") or {}).get("enabled")),
+        "astrbot_enabled": bool((wd_cfg.get("astrbot") or {}).get("enabled")),
+    }
+    tap_summary = {
+        "enabled": bool(tap_cfg.get("enabled")),
+        "retention_days": tap_cfg.get("retention_days"),
+        "max_sessions": tap_cfg.get("max_sessions"),
+        "max_size_mb": tap_cfg.get("max_size_mb"),
+        "sessions": int(tap_st.get("sessions") or 0),
+        "turns": int(tap_st.get("turns") or 0),
+        "size_mb": tap_size_mb,
+    }
+
+    summary = {
+        "version": version,
+        "active_realm": CURRENT_REALM,
+        "realms": realms,
+        "usage_24h": {
+            "total": usage_total,
+            "outcomes": outcomes,
+            "error_codes": error_codes,
+        },
+        "config": {
+            "concurrency": concurrency_cfg,
+            "cross_realm": cross_realm_cfg,
+            "watchdog": watchdog_summary,
+            "tap": tap_summary,
+        },
+    }
+
+    realm_parts = [
+        "%s(total=%d, ready=%d, banned=%d, need_relogin=%d)"
+        % (r, d["total"], d["ready"], d["banned"], d["need_relogin"])
+        for r, d in sorted(realms.items())
+    ]
+    lines = [
+        "wb-proxy Diagnostics Summary",
+        "Version: %s | Active Realm: %s" % (version, CURRENT_REALM),
+        "Accounts: " + " | ".join(realm_parts),
+        "Usage (24h): total=%d, outcomes=%s, error_codes=%s"
+        % (usage_total, json.dumps(outcomes, sort_keys=True), json.dumps(error_codes, sort_keys=True)),
+        "Concurrency: chat=%s, per_account=%s (cn=%s, intl=%s, wait=%ss)" % (
+            concurrency_cfg["max_concurrent_chat"],
+            concurrency_cfg["account_max_concurrent"],
+            concurrency_cfg["account_max_concurrent_cn"],
+            concurrency_cfg["account_max_concurrent_intl"],
+            concurrency_cfg["account_slot_wait_seconds"],
+        ),
+        "Cross-realm fallback: %s" % ("on" if cross_realm_cfg["realm_fallback_enabled"] else "off"),
+        "Watchdog: enabled=%s, interval=%sh, targets=%d, smtp=%s, astrbot=%s" % (
+            watchdog_summary["enabled"],
+            watchdog_summary["interval_hours"],
+            watchdog_summary["target_count"],
+            watchdog_summary["smtp_enabled"],
+            watchdog_summary["astrbot_enabled"],
+        ),
+        "Trace Tap: enabled=%s, size=%.2fMB, sessions=%d, turns=%d, max_size=%sMB, retention=%sd" % (
+            tap_summary["enabled"],
+            tap_summary["size_mb"],
+            tap_summary["sessions"],
+            tap_summary["turns"],
+            tap_summary["max_size_mb"],
+            tap_summary["retention_days"],
+        ),
+    ]
+    return {
+        "ok": True,
+        "version": version,
+        "summary": summary,
+        "text": "\n".join(lines),
+    }
+
 def extract_session_key(headers, payload):
     key = (
         headers.get("X-Conversation-Id") or
@@ -21702,27 +22125,43 @@ def stream_messages_events(raw_iter, model, holder=None):
             }))
         return frames
 
+    data_idle_cap = stream_data_idle_timeout()
+    last_data_at = time.monotonic()
     for line in iter_sse_lines(raw_iter):
         if state["done"] or state["failed"]:
             break
         data = strip_data_prefix(line.decode("utf-8", "replace"))
-        if not data:
+        if not data or data.startswith(":"):
+            if data_idle_cap > 0 and (time.monotonic() - last_data_at) > data_idle_cap:
+                raise TimeoutError("stream idle timeout: no data event for %.0fs" % data_idle_cap)
             continue
+        last_data_at = time.monotonic()
         if data == "[DONE]":
             break
         try:
             chunk = json.loads(data)
         except Exception:
             continue
-        if isinstance(chunk.get("error"), dict):
+        mid_err = classify_midstream_error(chunk) if isinstance(chunk, dict) else None
+        if mid_err is not None:
             state["failed"] = True
-            err = chunk["error"]
-            yield anthropic_sse_frame("error", {
-                "error": {
-                    "type": anthropic_error_type(502),
-                    "message": _anthropic_text(err.get("message") or "upstream error"),
-                }
-            })
+            holder["midstream_error"] = mid_err
+            holder["usage"] = state.get("usage")
+            try:
+                raw_iter.close()
+            except Exception:
+                pass
+            err_body = {
+                "type": anthropic_error_type(mid_err["status"]),
+                "message": _anthropic_text(mid_err["message"] or "upstream error"),
+            }
+            if mid_err.get("code"):
+                err_body["code"] = mid_err["code"]
+            if mid_err.get("reason"):
+                err_body["reason"] = mid_err["reason"]
+            if mid_err.get("retry_after"):
+                err_body["retry_after"] = mid_err["retry_after"]
+            yield anthropic_sse_frame("error", {"error": err_body})
             return
         start = ensure_start(chunk)
         if start:
@@ -22275,7 +22714,7 @@ def stream_responses_events(upstream, model, holder):
     last_data_at = time.monotonic()
     for raw in upstream:
         data = strip_data_prefix(raw.decode("utf-8", "replace"))
-        if not data:
+        if not data or data.startswith(":"):
             if data_idle_cap > 0 and (time.monotonic() - last_data_at) > data_idle_cap:
                 raise TimeoutError("stream idle timeout: no data event for %.0fs" % data_idle_cap)
             continue
@@ -22291,6 +22730,25 @@ def stream_responses_events(upstream, model, holder):
             chunk = json.loads(data)
         except Exception:
             continue
+        mid_err = classify_midstream_error(chunk) if isinstance(chunk, dict) else None
+        if mid_err is not None:
+            holder["midstream_error"] = mid_err
+            holder["usage"] = usage
+            try:
+                upstream.close()
+            except Exception:
+                pass
+            err_payload = {
+                "code": mid_err["code"],
+                "message": mid_err["message"],
+                "param": None,
+            }
+            if mid_err.get("reason"):
+                err_payload["reason"] = mid_err["reason"]
+            if mid_err.get("retry_after"):
+                err_payload["retry_after"] = mid_err["retry_after"]
+            yield ev("error", err_payload)
+            return
         u = chunk.get("usage")
         if u:
             if usage is None or (u.get("total_tokens") or 0) >= (usage.get("total_tokens") or 0):
@@ -22632,7 +23090,8 @@ BODYLESS_PANEL_POSTS = ("/console/toggle", "/shutdown", "/updates/check",
                         "/settings/device-token/reload",
                         "/tap/prune", "/tap/clear",
                         "/models/recovery/run",
-                        "/watchdog/run", "/watchdog/test-notify")
+                        "/watchdog/run", "/watchdog/test-notify",
+                        "/notify/test", "/notify/digest/run")
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -23474,6 +23933,12 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/watchdog") or path.startswith("/models/recovery"):
             return True
+        if path == "/models/probe" or path.startswith("/models/probe/"):
+            return True
+        if path.startswith("/diagnostics"):
+            return True
+        if path.startswith("/notify"):
+            return True
         if path.startswith("/tap"):
             return True
         return False
@@ -23658,6 +24123,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/watchdog/status":
             cfg = wb_settings.watchdog_config(ACCOUNTS_DIR)
             return self._json_panel(200, wb_watchdog.status(ACCOUNTS_DIR, cfg))
+        if path == "/diagnostics/summary":
+            return self._get_diagnostics_summary()
+        if path == "/notify/config":
+            return self._get_notify_config()
         if path == "/usage/governance":
             return self._json(200, wb_usage_gov.governance_status(
                 USAGE_DIR, accounts_dir=ACCOUNTS_DIR))
@@ -24473,48 +24942,33 @@ class Handler(BaseHTTPRequestHandler):
             b'data-ui-language="__WB_UI_LANGUAGE__"',
             ('data-ui-language="%s"' % language).encode("utf-8"),
         )
-        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
-        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
-        # 省下整页（约 470KB）的重复下载，手机 / Tailscale 远程访问体感最明显。
-        #
-        # 校验符必须覆盖**所有**影响响应体的输入，不只是文件本身：body 还取决于
-        # 上面注入的 ui_language——用户改一次界面语言，文件没动、body 却变了；
-        # 若 tag 只看文件，客户端带旧 tag 回来会拿到 304 + 旧语言的页面。所以 tag
-        # 由 (文件 mtime_ns, size, language) 三者派生：前两个代表文件字节（本文件
-        # 只在应用更新时被整体替换、从不原地修改），第三个就是本次实际注入的值，
-        # 三者组合变化 ⇔ 响应字节变化。mtime 用纳秒精度，同一秒内的两次替换也能
-        # 得到不同 tag。
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
         etag = None
         try:
             st = os.stat(DASHBOARD_HTML)
-            # 强校验符（不带 W/ 前缀）：响应是「文件字节 + 本次语言」的精确副本，
-            # tag 变 ⇔ 字节变。
-            etag = '"%x-%x-%s"' % (st.st_mtime_ns, st.st_size, language)
+            # 强校验符（不带 W/ 前缀）：响应是「文件字节 + 本次语言 + 编码形态」的精确副本，
+            # tag 变 ⇔ 字节变。gzip 与 identity 必须区分强 ETag（RFC 7232 §2.3.3）。
+            etag = ('"%x-%x-%s-gzip"' if use_gzip else '"%x-%x-%s"') % (
+                st.st_mtime_ns, st.st_size, language)
         except Exception:
-            # stat 取不到（或时间戳无法表示）不是致命错误：退化为一律按普通
-            # 200 处理，只是这一次没有条件请求支持，绝不让面板页本身打不开。
             etag = None
-        # 只认 If-None-Match，不发送、也不理会 If-Modified-Since。Last-Modified
-        # 只能描述文件的 mtime，而响应体还取决于语言：日期无法表达这个输入，
-        # 一旦发布出去，偏好日期的客户端就会拿它校验，语言一变就拿到过期的
-        # 304。ETag 覆盖全部输入、单靠它就足够完备，所以干脆不提供日期——
-        # 不发布它，客户端就没有用它的理由（RFC 7232 §2.2 里 Last-Modified 只是
-        # SHOULD，响应体并非单一文件、没有可一致表达的修改日期，只发 ETag 完备）。
         if etag is not None:
             inm = self.headers.get("If-None-Match")
             if inm is not None and _if_none_match_hit(inm, etag):
-                # 304 不带 body：浏览器手里已有一份，一个字节都不用再传。也不带
-                # Content-Length：304 按 RFC 7230 §3.3.3 在空行处结束，再报全量
-                # 长度反而会诱使客户端 / 代理等待一个永远不会来的 body。校验符和
-                # Cache-Control 必须原样重发（RFC 7232 §4.1），否则缓存会丢掉状态。
                 self.send_response(304)
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("Vary", "Accept-Encoding")
                 self.send_header("X-Robots-Tag", "noindex, nofollow")
                 self.send_header("ETag", etag)
                 self.end_headers()
                 return
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=6)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         # no-cache 而不是 no-store：允许存储，但每次使用前必须回源校验；配合
@@ -28012,6 +28466,79 @@ class Handler(BaseHTTPRequestHandler):
                 result["network"] = True
         return self._json(200, result)
 
+    def _route_models_probe(self, payload):
+        model = str(payload.get("model") or "").strip() or TEST_MODEL_DEFAULT
+        realm = str(payload.get("realm") or "auto").strip().lower()
+        try:
+            res = probe_model_endpoint(model=model, realm=realm)
+        except ValueError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        log("model probe: model=%s realm=%s acct=%s ok=%s status=%s elapsed=%sms%s" % (
+            res.get("model"), res.get("realm"), res.get("account") or "-",
+            res.get("ok"), res.get("status"), res.get("elapsed_ms"),
+            "" if res.get("ok") else " kind=%s" % (res.get("error_kind") or "error"),
+        ), level="INFO" if res.get("ok") else "WARN", tag="accounts")
+        return self._json_panel(200, res)
+
+    def _get_diagnostics_summary(self):
+        return self._json_panel(200, build_diagnostics_summary())
+
+    def _get_notify_config(self):
+        mod = _get_notify_module()
+        if mod is None:
+            return self._error(503, "notify module unavailable", "server_error")
+        cfg = mod.load_config(ACCOUNTS_DIR)
+        state = mod.get_state(ACCOUNTS_DIR) or {}
+        return self._json_panel(200, {
+            "ok": True,
+            "config": mod.public_config(cfg),
+            "state": state,
+            "last_digest_date": state.get("last_digest_date") or "",
+            "last_digest_at": state.get("last_digest_at") or 0,
+        })
+
+    def _post_notify_config(self, payload):
+        mod = _get_notify_module()
+        if mod is None:
+            return self._error(503, "notify module unavailable", "server_error")
+        try:
+            saved = mod.save_config(ACCOUNTS_DIR, payload)
+        except ValueError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        state = mod.get_state(ACCOUNTS_DIR) or {}
+        return self._json_panel(200, {
+            "ok": True,
+            "config": mod.public_config(saved),
+            "state": state,
+            "last_digest_date": state.get("last_digest_date") or "",
+            "last_digest_at": state.get("last_digest_at") or 0,
+        })
+
+    def _post_notify_test(self):
+        mod = _get_notify_module()
+        if mod is None:
+            return self._error(503, "notify module unavailable", "server_error")
+        cfg = mod.load_config(ACCOUNTS_DIR)
+        sent = mod.send_alert(
+            "wb-proxy 测试通知",
+            "info",
+            "这是一条来自 wb-proxy 通知中心的测试消息。",
+            cfg,
+        )
+        return self._json_panel(200, {
+            "ok": True,
+            "notifications": sent,
+        })
+
+    def _post_notify_digest_run(self):
+        mod = _get_notify_module()
+        if mod is None:
+            return self._error(503, "notify module unavailable", "server_error")
+        res = mod.send_daily_digest(POOL, ACCOUNTS_DIR, USAGE_DIR, force=True)
+        if not isinstance(res, dict):
+            res = {"ok": True, "result": res}
+        return self._json_panel(200, res)
+
     def _route_accounts_test_all(self, payload):
         """一键测试：该区域每个已启用账号各打一条最小请求，外加一条本机连通性。
 
@@ -29056,6 +29583,8 @@ class Handler(BaseHTTPRequestHandler):
                         heartbeat.write(cleaned_frame)
                     # 每一轮的 token 都是真的花掉的，记帐要加总
                     total_usage = sum_usage(total_usage, holder.get("usage"))
+                    if holder.get("midstream_error") is not None:
+                        break
                     internal = holder.get("internal_calls") or []
                     if not internal:
                         break
@@ -29136,6 +29665,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
+        mid_err = holder.get("midstream_error")
+        if mid_err is not None:
+            if mid_err.get("kind") == "model_busy" and hasattr(account, "arm_model_cooldown"):
+                wait_s = mid_err.get("retry_after") or 30
+                account.arm_model_cooldown(model, time.time() + wait_s)
+            record_error(
+                model, mid_err["status"], mid_err["message"],
+                elapsed_ms=wall, account=account.uid,
+                usage=holder.get("usage"), stream=True, ttft_ms=first_ms,
+                fp=fp, outcome=mid_err["kind"],
+                realm=realm, key=self._key_id(),
+            )
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="responses",
+                status=mid_err["status"], latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error=mid_err["message"], upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
+            return
         record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                      ttft_ms=first_ms,
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -29557,6 +30110,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
+        mid_err = holder.get("midstream_error")
+        if mid_err is not None:
+            if mid_err.get("kind") == "model_busy" and hasattr(account, "arm_model_cooldown"):
+                wait_s = mid_err.get("retry_after") or 30
+                account.arm_model_cooldown(model, time.time() + wait_s)
+            record_error(
+                model, mid_err["status"], mid_err["message"],
+                elapsed_ms=wall, account=account.uid,
+                usage=holder.get("usage"), stream=True, ttft_ms=first_ms,
+                fp=fp, outcome=mid_err["kind"],
+                realm=realm, key=self._key_id(),
+            )
+            self._tap_capture(
+                body=base_body or {"model": model}, protocol="messages",
+                status=mid_err["status"], latency_ms=wall, first_token_ms=first_ms,
+                stream=True, error=mid_err["message"], upstream_source=upstream,
+                upstream_body=base_body,
+                text=(raw_tap.text() if raw_tap is not None else None),
+                client_response=("".join(tap_client_frames) if tap_client_frames is not None else None),
+                usage=holder.get("usage"),
+                mapped_model=getattr(upstream, "_wb_billed_model", None) or model,
+                account=account, realm=realm,
+            )
+            return
         record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
                      ttft_ms=first_ms,
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -29722,6 +30299,20 @@ class Handler(BaseHTTPRequestHandler):
                 accounts_dir=ACCOUNTS_DIR, force=True)
             res["status"] = wb_model_recovery.status(ACCOUNTS_DIR)
             return self._json_panel(200, res)
+        if path == "/models/probe":
+            payload = self._payload_or_error()
+            if payload is None:
+                return
+            return self._route_models_probe(payload)
+        if path == "/notify/config":
+            payload = self._payload_or_error()
+            if payload is None:
+                return
+            return self._post_notify_config(payload)
+        if path == "/notify/test":
+            return self._post_notify_test()
+        if path == "/notify/digest/run":
+            return self._post_notify_digest_run()
         if path == "/watchdog/config":
             payload = self._payload_or_error()
             if payload is None:
@@ -30841,6 +31432,23 @@ def _probe_running_instance(args):
         return True
     return False
 
+def _init_panel_password_from_env(accounts_dir=None):
+    """Initialize panel password hash from PANEL_PASSWORD env when still default 'admin'."""
+    acc_dir = accounts_dir or ACCOUNTS_DIR
+    if not wb_settings.panel_password_is_default(acc_dir):
+        return False
+    env_pw = os.environ.get("PANEL_PASSWORD", "").strip()
+    if len(env_pw) < 4 or env_pw == wb_settings.DEFAULT_PANEL_PASSWORD:
+        return False
+    try:
+        wb_settings.set_panel_password(acc_dir, env_pw)
+        log("panel: initialized password from PANEL_PASSWORD env")
+        return True
+    except wb_settings.PanelPasswordCryptoError as exc:
+        log("panel      : failed to initialize password from PANEL_PASSWORD env: %s" % exc)
+        raise SystemExit("Cannot start: PANEL_PASSWORD could not be applied.") from exc
+
+
 def _bootstrap_runtime(args):
     global POOL, ACCOUNTS_DIR, API_KEY, SYSTEM_PROMPT
     global API_KEY_FILE_SET, SCHEDULER, LOG_STORE
@@ -30888,6 +31496,8 @@ def _bootstrap_runtime(args):
         except wb_settings.PanelPasswordCryptoError as exc:
             log("panel      : failed to set password from --panel-password: %s" % exc)
             raise SystemExit("Cannot start: the requested panel password could not be set.") from exc
+    elif _init_panel_password_from_env(ACCOUNTS_DIR):
+        pass
     elif wb_settings.panel_password_is_default(ACCOUNTS_DIR):
         log("panel      : password is still the default 'admin' - change it in the panel")
     # 实测单价账本：读回来才能让"付得起吗"用真实价格判断，而不是每次都从
@@ -31016,14 +31626,19 @@ def _log_startup_summary(args, api_key_generated):
             print("    API       : http://%s:%s/v1" % (ip, args.port))
             print("    Dashboard : http://%s:%s/" % (ip, args.port))
         print()
-        print("    API Key   : %s" % API_KEY)
+        log_full_key = (
+            bool(api_key_generated)
+            and os.environ.get("WB_LOG_FULL_API_KEY", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        display_key = API_KEY if log_full_key else _mask_api_key(API_KEY)
+        print("    API Key   : %s" % (display_key or "(none)"))
         if api_key_generated:
             print("                (newly generated & saved to accounts/settings.json)")
         else:
-            print("                (reused from accounts/settings.json)")
+            print("                (reused from accounts/settings.json; copy full key in panel Settings)")
         print()
-        print("    Open the dashboard (key already included):")
-        print("      http://%s:%s/?key=%s" % (ips[0], args.port, API_KEY))
+        print("    Open the dashboard:")
+        print("      http://%s:%s/" % (ips[0], args.port))
         print()
         print("    Clients: Base URL = the API address above, then paste the key.")
         print()
