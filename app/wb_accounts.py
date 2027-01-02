@@ -800,14 +800,35 @@ def desktop_effective_realm(hint, token, domain=None):
 _DEVICE_TOKEN_CACHE = {"key": None, "token": "", "at": 0.0}
 _DEVICE_TOKEN_LOCK = threading.Lock()
 _DEVICE_TOKEN_TTL = 300
-_DEVICE_TOKEN_MAX_BYTES = 1024
+_DEVICE_TOKEN_MAX_BYTES = 131072
+
+
+def _sanitize_device_token(raw):
+    """Validate and normalize an X-Device-Token value.
+
+    Accepts visible ASCII (0x21..0x7E) up to _DEVICE_TOKEN_MAX_BYTES (128 KiB).
+    Rejects control characters, whitespace inside the token, non-ASCII bytes,
+    and oversized values by returning "".
+    """
+    token = str(raw or "").strip()
+    if not token:
+        return ""
+    try:
+        encoded = token.encode("ascii")
+    except UnicodeEncodeError:
+        return ""
+    if len(encoded) > _DEVICE_TOKEN_MAX_BYTES:
+        return ""
+    if any(b < 0x21 or b > 0x7E for b in encoded):
+        return ""
+    return token
 
 
 def resolve_device_token(accounts_dir):
     """X-Device-Token fallback: a literal value, or a desktop token file.
 
     Mirrors the panel's device_token.go: the desktop client writes its
-    token to a file, the gateway reads it (max 1KB, trimmed) and caches
+    token to a file, the gateway reads it (max 128 KiB, trimmed) and caches
     the result for five minutes so the header hot path stays cheap.
     Failures degrade to an empty token instead of breaking a request.
     """
@@ -825,12 +846,14 @@ def resolve_device_token(accounts_dir):
         if (_DEVICE_TOKEN_CACHE["key"] == key
                 and now - _DEVICE_TOKEN_CACHE["at"] < _DEVICE_TOKEN_TTL):
             return _DEVICE_TOKEN_CACHE["token"]
-    token = literal
-    if not token and path:
+    token = _sanitize_device_token(literal) if literal else ""
+    if not literal and path:
         try:
-            if os.path.getsize(path) <= _DEVICE_TOKEN_MAX_BYTES:
+            # Allow a tiny whitespace/newline margin on disk, then enforce the
+            # exact _DEVICE_TOKEN_MAX_BYTES limit on the stripped token value.
+            if os.path.getsize(path) <= _DEVICE_TOKEN_MAX_BYTES + 64:
                 with open(path, encoding="utf-8") as fh:
-                    token = fh.read().strip()
+                    token = _sanitize_device_token(fh.read())
         except Exception:
             token = ""
     with _DEVICE_TOKEN_LOCK:
@@ -1129,9 +1152,9 @@ class Account(object):
         self.enterprise_id = str(data.get("enterpriseId") or "")
         self.access_token = token
         self.refresh_token = str(data.get("refreshToken") or "")
-        self.device_token = str(
+        self.device_token = _sanitize_device_token(
             data.get("deviceToken") or data.get("device_token") or ""
-        ).strip()
+        )
         # 静态 Key 永不过期（expiresAt 恒 0）。写 0 而不是「解 JWT 得到的 0」
         # 是有意的：ready() 里 exp 为 0 表示「不按时间淘汰」。
         self.expires_at = (0 if self.is_api_key
@@ -1232,8 +1255,8 @@ class Account(object):
         # it has always had; never persisted, never exported.
         self.last_error_detail = ""
         self.cooldown_until = 0.0
-        # 运行时标记：上游返回 401 或 token 为空时置为 True，提示需重新登录
-        self.token_expired = bool(not self.access_token)
+        # 运行时/持久化标记：上游返回 401/12153 或 token 为空时置为 True，提示需重新登录
+        self.token_expired = bool(not self.access_token or data.get("tokenExpired"))
         # 上游账号级封禁（403 / code 11140）：不是有期限的冷却，而是持久化的
         # 禁用状态。重启、刷新 token、换身份、一键测试都不能自动放回池子；
         # 只有操作者在面板手动启用才解除。旧版本的 restrictedUntil 在加载时
@@ -1439,6 +1462,7 @@ class Account(object):
             "poolScope": self.pool_scope,
             "lastError": self.last_error,
             "cooldownUntil": self.cooldown_until,
+            "tokenExpired": bool(self.token_expired),
             # 持久化：上游账号封禁按小时到工作日计，重启后仍然成立（见
             # note_restricted）。导入侧不认这个字段，换机器不会把账号一起停掉。
             "accountBanned": bool(self.account_banned),
@@ -1759,6 +1783,65 @@ class Account(object):
             if size > 0:
                 credits["remain_percent"] = "%.1f%%" % (remain / size * 100.0)
                 credits["used_percent"] = "%.1f%%" % (min(used, size) / size * 100.0)
+
+    def earliest_expiry_ts(self):
+        """Return the earliest positive unexpired credit package expiry timestamp (seconds), or None.
+
+        Skips depleted packages (remain <= 0), expired packages, non-credit
+        point packs, enterprise/no_expiry packages, and far-future sentinel
+        dates (> EXPIRY_SENTINEL_DAYS).
+        """
+        credits = self.credits
+        if not isinstance(credits, dict):
+            return None
+        now = time.time()
+        max_ts = now + EXPIRY_SENTINEL_DAYS * 86400.0
+
+        def _extract_pkg_ts(package):
+            if not isinstance(package, dict):
+                return None
+            if package.get("no_expiry"):
+                return None
+            if package.get("package_code") == "enterprise":
+                return None
+            if package.get("is_expired"):
+                return None
+            if "unit" in package and not is_credit_unit(package.get("unit")):
+                return None
+            if "remain" in package and package.get("remain") is not None:
+                try:
+                    if float(package.get("remain")) <= 0:
+                        return None
+                except (TypeError, ValueError):
+                    return None
+            ts = None
+            for key in ("expire_ts", "expiry_ts", "expires_at",
+                        "expire_time", "deduction_end_time",
+                        "cycle_end_time", "end_time"):
+                raw = package.get(key)
+                if raw in (None, "", 0, "0"):
+                    continue
+                parsed_ts, _ = _parse_billing_timestamp(raw)
+                if parsed_ts is not None:
+                    ts = parsed_ts
+                    break
+            if ts is None:
+                days = package.get("days_left")
+                if isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0:
+                    if float(days) <= EXPIRY_SENTINEL_DAYS:
+                        ts = now + float(days) * 86400.0
+            if ts is None or ts <= 0 or ts <= now or ts > max_ts:
+                return None
+            return float(ts)
+
+        earliest = None
+        for package in (credits.get("packages") or []):
+            ts = _extract_pkg_ts(package)
+            if ts is not None and (earliest is None or ts < earliest):
+                earliest = ts
+        if earliest is None and isinstance(credits.get("earliest_expiring"), dict):
+            earliest = _extract_pkg_ts(credits.get("earliest_expiring"))
+        return earliest
 
     def soonest_expiring_days(self):
         """Days until the earliest credit package that still has credits left.
@@ -2386,7 +2469,10 @@ class Account(object):
 
     def _device_token(self):
         """Optional X-Device-Token: account value, then literal, then file."""
-        token = str(getattr(self, "device_token", "") or "").strip()
+        omit_fn = getattr(wb_identity, "omit_device_token_for_realm", None)
+        if callable(omit_fn) and omit_fn(self.realm):
+            return ""
+        token = _sanitize_device_token(getattr(self, "device_token", ""))
         if token:
             return token
         directory = (getattr(self, "accounts_dir", "")
@@ -4846,6 +4932,13 @@ class AccountPool(object):
         self.log = log or (lambda msg: None)
         self.accounts = []
         self.logins = {}
+        # States currently executing an upstream auth/token poll (prevents concurrent
+        # double-exchange of single-use OAuth states that triggers 12153).
+        self._login_polling = set()
+        # Catalog-only temporary skip windows: uid -> epoch seconds until skipped.
+        # Isolated from chat dispatch cooldowns so transient catalog 401s never
+        # cool down healthy accounts for chat traffic.
+        self._catalog_skip_until = {}
         # Slots picked by a login whose auth/state request is still in flight.
         self._login_slot_reserved = set()
         self._lock = threading.RLock()
@@ -5020,6 +5113,9 @@ class AccountPool(object):
                 self.accounts[self.accounts.index(existing)] = account
             else:
                 self.accounts.append(account)
+            skip_map = getattr(self, "_catalog_skip_until", None)
+            if isinstance(skip_map, dict):
+                skip_map.pop(account.uid, None)
             account.save(self.dir)
             self.apply_proxy_slots()
             self.apply_reserve_credits()
@@ -5033,6 +5129,9 @@ class AccountPool(object):
             if account is None: return False
             account.delete()
             self.accounts.remove(account)
+            skip_map = getattr(self, "_catalog_skip_until", None)
+            if isinstance(skip_map, dict):
+                skip_map.pop(uid, None)
             return True
 
     def preview_import_rows(self, rows, realm=None, overwrite=False):
@@ -5686,7 +5785,7 @@ class AccountPool(object):
         return account
 
     def pick(self, realm=None, exclude=None, model=None, page=None, allowed=None,
-             scope=None, model_resolver=None):
+             scope=None, model_resolver=None, prefer_expiring=False):
         exclude = exclude or set()
         multi_realm = _is_multi_realm(realm)
         with self._lock:
@@ -5716,6 +5815,9 @@ class AccountPool(object):
         # 全部权重都是 1（默认）时这一层直接返回 None，分派与从前完全一致。
         account = self._pick_weighted_first(
             snapshot, exclude, model, model_resolver=model_resolver)
+        if account is None and prefer_expiring:
+            account = self._pick_soonest_expiring(
+                snapshot, exclude, model, model_resolver=model_resolver)
         if account is None:
             account = self._pick_expiring_first(
                 snapshot, exclude, model, model_resolver=model_resolver)
@@ -5735,6 +5837,24 @@ class AccountPool(object):
         if account is not None:
             account.last_used_at = time.time()
         return account
+
+    def _pick_soonest_expiring(self, snapshot, exclude, model, model_resolver=None):
+        """When prefer_expiring=True, pick the ready account with the soonest expiry."""
+        best = None
+        best_ts = None
+        for account in snapshot:
+            if account.uid in exclude:
+                continue
+            eff_model = _eff_model(account, model, model_resolver)
+            if not account.ready(model=eff_model):
+                continue
+            ts = account.earliest_expiry_ts()
+            if ts is None:
+                continue
+            if best_ts is None or ts < best_ts:
+                best_ts = ts
+                best = account
+        return best
 
     def _pick_weighted_first(self, snapshot, exclude, model, model_resolver=None):
         """手动权重 > 1 的账号优先接单，或 None（没有可交的）。
@@ -6039,6 +6159,102 @@ class AccountPool(object):
                 if account.access_token: return account
             return candidates[0] if candidates else None
 
+    def representative_candidates(self, realm=None, limit=5, scope=None):
+        """Return up to `limit` eligible enabled accounts for catalog discovery.
+
+        Prefers ready accounts first, then falls back to other eligible
+        non-expired accounts in `realm`. Skips disabled, token-less, banned,
+        token-expired, and catalog-only skip-windowed accounts without mutating
+        any chat dispatch state or triggering token refreshes.
+        """
+        cap = 5 if limit is None else max(0, int(limit))
+        if cap <= 0:
+            return []
+        now = time.time()
+        with self._lock:
+            skip_map = getattr(self, "_catalog_skip_until", None)
+            if isinstance(skip_map, dict):
+                expired_uids = [u for u, until in skip_map.items() if float(until or 0.0) <= now]
+                for u in expired_uids:
+                    skip_map.pop(u, None)
+                active_skips = dict(skip_map)
+            else:
+                active_skips = {}
+            candidates = [a for a in self.accounts if not realm or a.realm == realm]
+        if scope is not None:
+            candidates = [a for a in candidates
+                          if wb_pool_scope.in_scope(a, scope)]
+        ready = []
+        fallback = []
+        for account in candidates:
+            if not getattr(account, "enabled", True):
+                continue
+            if not str(getattr(account, "access_token", "") or "").strip():
+                continue
+            if getattr(account, "account_banned", False):
+                continue
+            if getattr(account, "token_expired", False):
+                continue
+            if float(active_skips.get(account.uid, 0.0) or 0.0) > now:
+                continue
+            exp = getattr(account, "expires_at", 0) or jwt_exp(account.access_token)
+            locally_expired = bool(exp and exp <= now)
+            if not locally_expired and account.ready(refresh=False):
+                ready.append(account)
+            else:
+                fallback.append(account)
+        return (ready + fallback)[:cap]
+
+    def mark_catalog_auth_failure(self, account, revoked=False, ttl=300):
+        """Record a catalog-discovery auth failure without harming chat dispatch.
+
+        - revoked=True (confirmed 12153 / invalid_grant / revoked): marks the
+          account token_expired=True, records a risk event if available, and
+          persists the account file when self.dir exists.
+        - revoked=False (transient 401): adds account.uid to the catalog-only
+          skip cache for `ttl` seconds, leaving chat dispatch unaffected.
+        """
+        if account is None:
+            return
+        uid = getattr(account, "uid", "")
+        if revoked:
+            account.token_expired = True
+            with self._lock:
+                skip_map = getattr(self, "_catalog_skip_until", None)
+                if isinstance(skip_map, dict) and uid:
+                    skip_map.pop(uid, None)
+            pool_dir = getattr(self, "dir", "")
+            if pool_dir and not getattr(account, "accounts_dir", ""):
+                account.accounts_dir = pool_dir
+            record_fn = getattr(account, "_record_risk_event", None)
+            if callable(record_fn):
+                try:
+                    record_fn(
+                        "catalog_token_revoked",
+                        "critical",
+                        "目录刷新触发凭据吊销/失效，需重新登录",
+                        detail="catalog_auth_revoked",
+                    )
+                except Exception:
+                    pass
+            if pool_dir and os.path.isdir(pool_dir):
+                try:
+                    account.save(pool_dir)
+                except Exception as exc:
+                    log_fn = getattr(self, "log", None)
+                    if callable(log_fn):
+                        log_fn("catalog auth failure save failed for %s: %s"
+                               % (str(uid)[:8], exc))
+            return
+        until = time.time() + max(1, int(ttl))
+        with self._lock:
+            skip_map = getattr(self, "_catalog_skip_until", None)
+            if not isinstance(skip_map, dict):
+                skip_map = {}
+                self._catalog_skip_until = skip_map
+            if uid:
+                skip_map[uid] = until
+
     def find_unique(self, ref):
         """Resolve a pinned-route ref to exactly one account.
 
@@ -6153,11 +6369,18 @@ class AccountPool(object):
         state = str(state or "").strip()
         with self._lock:
             info = self.logins.get(state)
-        if not info:
-            return {"status": "unknown", "message": "state not recognised - start the login again"}
-        if time.time() - info["created"] > LOGIN_TTL_SECONDS:
-            with self._lock: self.logins.pop(state, None)
-            return {"status": "expired", "message": "login window expired - start again"}
+            if not info:
+                return {"status": "unknown", "message": "state not recognised - start the login again"}
+            if time.time() - info["created"] > LOGIN_TTL_SECONDS:
+                self.logins.pop(state, None)
+                return {"status": "expired", "message": "login window expired - start again"}
+            polling = getattr(self, "_login_polling", None)
+            if polling is None:
+                polling = set()
+                self._login_polling = polling
+            if state in polling:
+                return {"status": "pending", "message": "login poll already in progress"}
+            polling.add(state)
         realm = info.get("realm") or "intl"
         proxy_url = info.get("proxy") or ""
         cfg = get_realm_config(realm)
@@ -6171,24 +6394,36 @@ class AccountPool(object):
             "Referer": cfg["origin"] + "/",
         }
         try:
-            payload = http_json(url, method="GET", headers=headers, timeout=30, retries=2,
-                                proxy=proxy_url)
-        except Exception as exc:
-            return {"status": "pending", "message": "poll error: %s" % exc}
-        code = payload.get("code")
-        if code == LOGIN_PENDING:
-            return {"status": "pending", "message": payload.get("msg") or "waiting for browser login"}
-        if code != 0:
-            return {"status": "error", "message": "code=%s msg=%s" % (code, payload.get("msg"))}
-        data = payload.get("data") or {}
-        token = data.get("accessToken")
-        if not token:
-            return {"status": "pending", "message": "waiting for token"}
+            try:
+                # Single-use auth state: NEVER auto-retry (retries=1), otherwise a
+                # transient drop after upstream consumed the code triggers 12153.
+                payload = http_json(url, method="GET", headers=headers, timeout=30, retries=1,
+                                    proxy=proxy_url)
+            except Exception as exc:
+                return {"status": "pending", "message": "poll error: %s" % exc}
+            code = payload.get("code")
+            if code == LOGIN_PENDING:
+                return {"status": "pending", "message": payload.get("msg") or "waiting for browser login"}
+            if code != 0:
+                return {"status": "error", "message": "code=%s msg=%s" % (code, payload.get("msg"))}
+            data = payload.get("data") or {}
+            token = data.get("accessToken")
+            if not token:
+                return {"status": "pending", "message": "waiting for token"}
+            # Claim/remove state immediately once a token is received so concurrent
+            # or late poll calls can never double-exchange the same state.
+            with self._lock:
+                claimed = self.logins.pop(state, None)
+            if claimed is None:
+                return {"status": "unknown", "message": "state already claimed"}
+        finally:
+            with self._lock:
+                polling = getattr(self, "_login_polling", None)
+                if polling is not None:
+                    polling.discard(state)
         uid = jwt_uid(token)
         expected_uid = str(info.get("expected_uid") or "").strip()
         if expected_uid and uid != expected_uid:
-            with self._lock:
-                self.logins.pop(state, None)
             return {
                 "status": "error",
                 "message": "scanned wrong account: expected %s, got %s" % (
@@ -6245,14 +6480,17 @@ class AccountPool(object):
                 )
             except Exception as exc:
                 region_status = {"ok": False, "msg": str(exc)}
-        with self._lock: self.logins.pop(state, None)
         res = {"status": "ok", "account": account.public()}
         if region_status is not None:
             res["regionStatus"] = region_status
         return res
 
     def cancel_login(self, state):
-        with self._lock: return self.logins.pop(state, None) is not None
+        with self._lock:
+            polling = getattr(self, "_login_polling", None)
+            if polling is not None:
+                polling.discard(state)
+            return self.logins.pop(state, None) is not None
 
     def import_desktop_credential(self, path=None, realm=None, source="desktop-app"):
         if not path:
@@ -6479,7 +6717,8 @@ EXPORT_VERSION = 1
 # exported for inspection but never trusted on import: a stale cooldown or a
 # disabled flag from another machine would silently cripple the target pool.
 VOLATILE_FIELDS = ("cooldownUntil", "lastError", "credits", "lastCheckin",
-                   "lastDailyChat", "lastActivityReport", "modelCaps", "tier")
+                   "lastDailyChat", "lastActivityReport", "modelCaps", "tier",
+                   "tokenExpired")
 
 # The subset of VOLATILE_FIELDS that must not round-trip through the local
 # credential file at all: they are not trusted on load and not written by save(),
