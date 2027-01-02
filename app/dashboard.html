@@ -2740,6 +2740,9 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '一键完成一次性任务': 'Run all one-time tasks',
     '一键执行每日任务': 'Run all daily tasks',
     '夜猫子任务': 'Night-owl task',
+    '活动中心与抽奖': 'Activity center & lottery',
+    '活动中心与抽奖执行完成': 'Activity center & lottery completed',
+    '活动中心与抽奖未完成': 'Activity center & lottery incomplete',
     '猫猫旅行': 'Cat travel',
     '连登管家与抽奖': 'Streak rewards & lottery',
     '一键国际版签到': 'One-click Global check-in',
@@ -3966,6 +3969,9 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     "全选筛选结果": "全選篩選結果",
     "删除已选": "刪除已選",
     "夜猫子任务": "夜貓子任務",
+    "活动中心与抽奖": "活動中心與抽獎",
+    "活动中心与抽奖执行完成": "活動中心與抽獎執行完成",
+    "活动中心与抽奖未完成": "活動中心與抽獎未完成",
     "连登管家与抽奖": "連登管家與抽獎",
     "国内版每日签到": "國內版每日簽到",
     "国内版任务": "國內版任務",
@@ -6543,6 +6549,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <button id="btnCatTravel" onclick="triggerCatTravel(this)">猫猫旅行</button>
           <button id="btnRunStreakBonus" onclick="triggerStreakBonus(this)">连登管家与抽奖</button>
           <button id="btnRunNightTask" onclick="triggerNightTask(this)">夜猫子任务</button>
+          <button id="btnActivityCampaigns" onclick="runActivityCampaigns(this)">活动中心与抽奖</button>
         </div>
       </div>
       <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(185px,1fr))">
@@ -9171,14 +9178,45 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
 </div>
 
 <script>
-let loginState = null, loginTimer = null;
+let loginState = null, loginTimer = null, _loginCloseTimer = null;
+let _loginPollGen = 0;
+let _loginPollInFlight = false;
+const _loginPollDoneStates = new Map();
+const _LOGIN_POLL_DONE_TTL_MS = 60000;
+
+function _pruneLoginPollDoneStates(now){
+  const ts = now || Date.now();
+  for(const [st, doneAt] of _loginPollDoneStates.entries()){
+    if(ts - doneAt >= _LOGIN_POLL_DONE_TTL_MS){
+      _loginPollDoneStates.delete(st);
+    }
+  }
+}
+
+function _isLoginStateDone(state){
+  if(!state) return false;
+  const now = Date.now();
+  _pruneLoginPollDoneStates(now);
+  const doneAt = _loginPollDoneStates.get(state);
+  return doneAt !== undefined && (now - doneAt) < _LOGIN_POLL_DONE_TTL_MS;
+}
+
+function _markLoginStateDone(state){
+  if(!state) return;
+  const now = Date.now();
+  _pruneLoginPollDoneStates(now);
+  _loginPollDoneStates.set(state, now);
+}
 
 function openLogin(){
+  if(_loginCloseTimer){ clearTimeout(_loginCloseTimer); _loginCloseTimer = null; }
   const m = document.getElementById("loginModal");
   if(m) m.classList.add("show");
 }
 
 function closeLogin(){
+  _loginPollGen++;
+  if(_loginCloseTimer){ clearTimeout(_loginCloseTimer); _loginCloseTimer = null; }
   const m = document.getElementById("loginModal");
   if(m) m.classList.remove("show");
   if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
@@ -9211,9 +9249,11 @@ async function loadLoginProxyOptions(){
 }
 
 async function openLoginModal(targetRealm){
+  const gen = ++_loginPollGen;
   openLogin();
   // 先刷新下拉再发起登录：上次选的槽若已删除/停用，这里会回落到「直连」。
   await loadLoginProxyOptions();
+  if(gen !== _loginPollGen) return;
   const realm = targetRealm || window.VIEW_REALM || "intl";
   const isCn = (realm === "cn");
   const rCn = document.getElementById("radioCn");
@@ -9232,6 +9272,8 @@ function restartLogin(){
 }
 
 async function triggerLoginForSelectedRealm(){
+  const gen = ++_loginPollGen;
+  if(_loginCloseTimer){ clearTimeout(_loginCloseTimer); _loginCloseTimer = null; }
   const checkedRadio = document.querySelector('input[name="loginRealm"]:checked');
   const realm = checkedRadio ? checkedRadio.value : (window.VIEW_REALM || "intl");
   const isCn = (realm === "cn");
@@ -9264,6 +9306,12 @@ async function triggerLoginForSelectedRealm(){
     const startBody = {platform: "CLI", realm: realm, proxySlot: proxySlot};
     if(region) startBody.region = region;
     const r = await postJSON("/accounts/login/start", startBody);
+    if(gen !== _loginPollGen){
+      if(r && r.state){
+        postJSON("/accounts/login/cancel", {state: r.state}).catch(()=>{});
+      }
+      return;
+    }
     loginState = r.state;
     const ph = document.getElementById("loginProxyHint");
     // r.proxy 只有 host:port（后端已去掉用户名密码）。
@@ -9275,9 +9323,10 @@ async function triggerLoginForSelectedRealm(){
       '<a class="login-link" id="loginLink" href="' + esc(r.authUrl) + '" target="_blank" rel="noopener">' + esc(r.authUrl) + '</a>'
       + '<button class="sec mini" onclick="copyLoginLink()">复制登录链接</button>'
       + '<div class="hint">点击上方链接在浏览器里完成登录授权。登录完成后本窗口会自动检测并完成入池。</div>';
-    pollLogin();
-    loginTimer = setInterval(pollLogin, 2500);
+    pollLogin(gen);
+    loginTimer = setInterval(() => pollLogin(gen), 2500);
   }catch(e){
+    if(gen !== _loginPollGen) return;
     if(statusBox) statusBox.textContent = "发起失败: " + e.message;
     if(s1) s1.className = "step";
   }
@@ -9294,15 +9343,29 @@ async function copyLoginLink(){
   }
 }
 
-async function pollLogin(){
-  if(!loginState) return;
+async function pollLogin(expectedGen){
+  const gen = (expectedGen === undefined) ? _loginPollGen : expectedGen;
+  if(gen !== _loginPollGen) return;
+  const state = loginState;
+  if(!state) return;
+  if(_loginPollInFlight) return;
+  if(_isLoginStateDone(state)){
+    if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
+    return;
+  }
+  _loginPollInFlight = true;
+  let okResult = null;
   try{
-    const r = await getJSON("/accounts/login/poll?state=" + encodeURIComponent(loginState));
+    const r = await getJSON("/accounts/login/poll?state=" + encodeURIComponent(state));
+    if(gen !== _loginPollGen || loginState !== state || _isLoginStateDone(state)){
+      return;
+    }
     const s3 = document.getElementById("step3");
     const statusBox = document.getElementById("loginStatus");
     if(s3) s3.className = "step active";
     if(statusBox) statusBox.textContent = r.message || r.status;
     if(r.status === "ok"){
+      _markLoginStateDone(state);
       if(s3) s3.className = "step done";
       let okMsg = "登录成功：" + (r.account && r.account.nickname) + " 已加入账号池";
       if(r.regionStatus && r.regionStatus.msg){
@@ -9311,15 +9374,26 @@ async function pollLogin(){
       if(statusBox) statusBox.textContent = okMsg;
       if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
       loginState = null;
-      await loadAccounts();
-      setTimeout(closeLogin, 1500);
-      if(r.account && r.account.uid && r.account.realm === 'cn' && taskActive(r.account)){
-        await offerCnTasksAfterImport([r.account.uid]);
-      }
+      okResult = r;
     }else if(r.status === "error" || r.status === "expired" || r.status === "unknown"){
+      _markLoginStateDone(state);
       if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
+      if(loginState === state) loginState = null;
     }
-  }catch(e){}
+  }catch(e){
+  }finally{
+    _loginPollInFlight = false;
+  }
+  if(okResult){
+    await loadAccounts();
+    if(gen === _loginPollGen){
+      if(_loginCloseTimer){ clearTimeout(_loginCloseTimer); _loginCloseTimer = null; }
+      _loginCloseTimer = setTimeout(closeLogin, 1500);
+    }
+    if(okResult.account && okResult.account.uid && okResult.account.realm === 'cn' && taskActive(okResult.account)){
+      await offerCnTasksAfterImport([okResult.account.uid]);
+    }
+  }
 }
 
 
@@ -11321,6 +11395,32 @@ async function triggerNightTask(btn, uidOverride){
     return false;
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '夜猫子任务'; }
+  }
+}
+
+async function runActivityCampaigns(btn, uidOverride){
+  const oldText = btn ? btn.textContent : '活动中心与抽奖';
+  if(btn){ btn.disabled = true; btn.textContent = '执行中...'; }
+  try{
+    const payload = {};
+    const uid = taskUidForRequest(uidOverride);
+    if(uid) payload.uid = uid;
+    const d = await postJSON("/tasks/campaigns", payload);
+    const ok = !!(d && d.ok !== false);
+    const claimed = Number(d && d.total_claimed);
+    let msg = (d && d.msg) ? String(d.msg) : (ok ? "活动中心与抽奖执行完成" : "活动中心与抽奖未完成");
+    if(Number.isFinite(claimed) && claimed > 0 && !msg.includes(String(claimed))){
+      msg += "（累计领取 " + claimed + " 项）";
+    }
+    toast(msg, ok ? "ok" : "warn");
+    await loadAccounts();
+    await loadGrowthTasks();
+    return ok;
+  }catch(e){
+    toast("活动中心与抽奖失败: " + e.message, "bad");
+    return false;
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = oldText || '活动中心与抽奖'; }
   }
 }
 
@@ -16528,7 +16628,10 @@ function panelSessionLost(){
   // 2.5s 定时器。不清它的话：网关重启/会话过期时弹窗还开着，pollLogin 每 2.5 秒
   // 打一次 /accounts/login/poll，每次 401 又回到这里开闸门，这个标签页就会永远
   // 每 2.5 秒刷一次 401（实测 9 秒内又发 3 次，永不停止）。
+  _loginPollGen++;
   if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
+  if(_loginCloseTimer){ clearTimeout(_loginCloseTimer); _loginCloseTimer = null; }
+  loginState = null;
   panelClearToken();
   // 账号筛选是内存态，重新登录不会刷新页面：网关重启前设的搜索词 / 状态 / 分组
   // 会原样留着，于是登录后账号列表被旧条件过滤成空（「当前禁用」区用的是未筛选
