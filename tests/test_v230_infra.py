@@ -52,7 +52,14 @@ def _init_temp_git_repo(base_dir: Path, extra_files: dict[str, str | bytes] | No
 class TestDockerfileV230(unittest.TestCase):
     def test_no_empty_env_api_key_and_version_bumped(self):
         dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-        self.assertRegex(dockerfile, r"(?m)^ARG\s+WB_VERSION=2\.3\.0\s*$")
+        m = re.search(r"(?m)^ARG\s+WB_VERSION=([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?)\s*$", dockerfile)
+        self.assertIsNotNone(m, "Dockerfile must define SemVer ARG WB_VERSION")
+        parts = tuple(int(p) for p in m.group(1).split("-")[0].split("."))
+        self.assertGreaterEqual(parts, (2, 3, 0))
+        wb_proxy_src = (REPO_ROOT / "app" / "wb_proxy.py").read_text(encoding="utf-8")
+        bm = re.search(r'(?m)^BASE_VERSION\s*=\s*"([^"]+)"', wb_proxy_src)
+        self.assertIsNotNone(bm)
+        self.assertEqual(m.group(1), bm.group(1))
         self.assertNotRegex(dockerfile, r"(?m)^\s*(?:ENV|ARG)\b.*\bAPI_KEY\s*=")
         self.assertNotRegex(dockerfile, r"(?m)^\s*API_KEY\s*=")
         self.assertIn("WB_VERSION=${WB_VERSION}", dockerfile)

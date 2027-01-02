@@ -72,9 +72,59 @@ import wb_settings
 # `/v3/config` 目录端点有 UA 门禁，始终使用 desktop_cli_ua() 发送三段式 CLI UA。
 DESKTOP_VERSION_INTL = "5.11.3"
 DESKTOP_VERSION_CN = "5.11.3"
+DESKTOP_VERSION_CN_LINUX = "5.11.8"
 DESKTOP_CLI_CN = "2.161.0"
+LINUX_DEVICE_TOKEN_ERROR = "unsupported_platform"
 UA_STYLE_DESKTOP = "desktop"
 UA_STYLE_CLI = "cli"
+_CN_LINUX_MODE = None
+
+
+def cn_linux_mode():
+    """Return True when optional CN Linux 5.11.8 desktop mode is enabled.
+
+    Default is False so existing 5.11.3 Windows/macOS behavior stays intact.
+    Checks the runtime toggle from configure_cn_linux_mode() first, then env
+    WB_CN_LINUX_MODE ('1', 'true', 'on').
+    """
+    if _CN_LINUX_MODE is not None:
+        return bool(_CN_LINUX_MODE)
+    raw = str(os.environ.get("WB_CN_LINUX_MODE") or "").strip().lower()
+    return raw in ("1", "true", "on")
+
+
+def configure_cn_linux_mode(enabled):
+    """Runtime toggle for CN Linux 5.11.8 mode (None resets to env default)."""
+    global _CN_LINUX_MODE
+    _CN_LINUX_MODE = None if enabled is None else bool(enabled)
+    return cn_linux_mode()
+
+
+def omit_device_token_for_realm(realm):
+    """Return True when callers should omit X-Device-Token for this realm.
+
+    International realm never sends X-Device-Token (#448). In CN Linux 5.11.8
+    mode, the Linux desktop client has no native QIMEI/TuringShield SDK, so
+    callers omit X-Device-Token for realm == 'cn' as well.
+    """
+    r = str(realm or "").strip().lower()
+    if r == "intl":
+        return True
+    if r == "cn":
+        return cn_linux_mode()
+    return False
+
+
+def desktop_client_headers(realm):
+    """Extra desktop platform headers (non-empty in CN Linux 5.11.8 mode)."""
+    if realm == "cn" and cn_linux_mode():
+        return {
+            "X-Client-Platform": "linux",
+            "X-OS": "Linux",
+            "X-OS-Platform": "linux",
+            "X-Platform": "linux",
+        }
+    return {}
 
 #: 官方 CodeBuddy CLI 的版本号：npm 包 @tencent-ai/codebuddy-code 的 package
 #: version。product.json 没有覆盖 platformVersion / productVersion，所以
@@ -224,7 +274,13 @@ def _version(key):
 
 
 def desktop_version(realm):
-    return _version("desktop_cn" if realm == "cn" else "desktop_intl")
+    if realm == "cn":
+        if "desktop_cn" in _VERSION_OVERRIDES:
+            return str(_VERSION_OVERRIDES["desktop_cn"])
+        if cn_linux_mode():
+            return DESKTOP_VERSION_CN_LINUX
+        return _VERSION_DEFAULTS["desktop_cn"]
+    return _version("desktop_intl")
 
 
 def ua_style():
@@ -250,13 +306,18 @@ def desktop_ua(realm):
     if ua_style() == UA_STYLE_CLI:
         return desktop_cli_ua(realm)
     app = desktop_version(realm)
+    if realm == "cn" and cn_linux_mode():
+        return "WorkBuddy/%s (Linux; x86_64)" % app
     platform_name = "WorkBuddy" if realm == "cn" else "WorkBuddy AI"
     return "%s/%s" % (platform_name, app)
 
 
 def billing_ua(realm="cn"):
     """Single-segment billing/auth UA synced with identity_versions overrides."""
-    return "WorkBuddy/%s" % desktop_version(realm)
+    app = desktop_version(realm)
+    if realm == "cn" and cn_linux_mode():
+        return "WorkBuddy/%s (Linux; x86_64)" % app
+    return "WorkBuddy/%s" % app
 
 
 DESKTOP_UA_INTL = desktop_ua("intl")
@@ -554,12 +615,15 @@ def build_identity_headers(product, realm, uid, token,
             "X-Request-ID": msg_id,
         }
         compat = desktop_chat_compat_enabled(accounts_dir)
+        headers.update(desktop_client_headers(realm))
         headers.update(trace_headers(with_parent=compat))
         if compat:
             # Desktop profile reported by workbuddy2api-panel's headers.go
             # (CN 5.8.3 / intl 5.8.4); shared SDK values remain configurable.
             # Not a claim that Python's TLS stack matches the official client.
             sdk_headers = cli_stainless_headers()
+            if is_cn and cn_linux_mode():
+                sdk_headers["x-stainless-os"] = "Linux"
             # Desktop request timeout is not verified; do not copy CLI's budget.
             sdk_headers.pop("x-stainless-timeout", None)
             headers.update(sdk_headers)

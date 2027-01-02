@@ -105,10 +105,11 @@ class _FakeUpstream:
 
 class TestVersionAndApiKeyMasking(unittest.TestCase):
     def test_base_version_is_230(self):
-        self.assertEqual(wb_proxy.BASE_VERSION, "2.3.0")
+        parts = tuple(int(p) for p in wb_proxy.BASE_VERSION.split("-")[0].split("."))
+        self.assertGreaterEqual(parts, (2, 3, 0))
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("WB_VERSION", None)
-            self.assertEqual(wb_proxy._resolve_running_version(), "2.3.0")
+            self.assertEqual(wb_proxy._resolve_running_version(), wb_proxy.BASE_VERSION)
 
     def test_mask_api_key_helper(self):
         self.assertEqual(wb_proxy._mask_api_key(""), "")

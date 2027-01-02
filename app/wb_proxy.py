@@ -103,7 +103,7 @@ try:
 except ImportError:
     wb_notify = None
 
-BASE_VERSION = "2.3.0"
+BASE_VERSION = "2.4.0"
 _VERSION_ENV_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z._-]+)?$")
 LARGE_BODY_GZIP_THRESHOLD = 65536
 
@@ -13656,9 +13656,13 @@ def model_entry(mid, meta, realm=None):
         directory=ACCOUNTS_DIR)
     item["context_length"] = ctx_value
     item["max_input_tokens"] = ctx_value
+    if type(ctx_value) is int and ctx_value > 0:
+        item["maxInputTokens"] = ctx_value
     if out_value:
         item["max_output_tokens"] = out_value
         item["max_completion_tokens"] = out_value
+        if type(out_value) is int and out_value > 0:
+            item["maxOutputTokens"] = out_value
     # Annotate the measured upstream clamp (from output_probes.json) without
     # overriding the model's spec value; the panel shows "钳制 N×" beside it.
     clamp = wb_probes.clamp_for(ACCOUNTS_DIR, mid)
@@ -13774,6 +13778,10 @@ def remote_config_headers(account, realm, ua=None):
     # glm-5.2-aicc / glm-5.3-flashx / kimi-k3-2 / minimax-m3-pay。
     if getattr(account, "is_api_key", False):
         headers["X-API-Key"] = account.access_token
+    if realm == "cn" and getattr(wb_identity, "cn_linux_mode", lambda: False)():
+        client_hdrs = getattr(wb_identity, "desktop_client_headers", None)
+        if callable(client_hdrs):
+            headers.update(client_hdrs(realm))
     return headers
 
 
@@ -13924,19 +13932,92 @@ def curate_remote_catalog(realm, ids, meta=None):
     return out
 
 
+def _catalog_representative_candidates(realm, limit=5):
+    """Return up to `limit` candidate accounts for /v3/config catalog discovery.
+
+    Uses POOL.representative_candidates(realm, limit=limit) when available and
+    gracefully falls back to representative_account() on older pool stubs.
+    """
+    if POOL is None:
+        return []
+    cand_fn = getattr(POOL, "representative_candidates", None)
+    if callable(cand_fn):
+        raw = cand_fn(realm, limit=limit) or []
+        return [acc for acc in raw if acc is not None and getattr(acc, "access_token", "")]
+    account = representative_account(
+        realm=realm, scope=_representative_text_scope())
+    if account is None or not getattr(account, "access_token", ""):
+        return []
+    return [account]
+
+
+def _classify_catalog_auth_error(exc=None, payload=None):
+    """Classify a /v3/config failure into (is_auth_failure, is_revoked).
+
+    - Confirmed revocation markers (`12153`, `revoked`, `invalid_grant`) yield
+      (True, True) regardless of whether they arrive in an HTTPError body,
+      exception text, or a 200 JSON error envelope.
+    - Plain HTTP 401 / Unauthorized without revocation markers yields
+      (True, False) so the candidate is placed into the temporary catalog-only
+      skip window instead of permanently expiring it.
+    """
+    status = None
+    chunks = []
+    if exc is not None:
+        status = getattr(exc, "code", None)
+        if status is None:
+            status = getattr(exc, "status", None)
+        chunks.append(str(exc))
+        reason = getattr(exc, "reason", None)
+        if reason:
+            chunks.append(str(reason))
+        raw_body = getattr(exc, "wb_body", None)
+        if raw_body is None and hasattr(exc, "read"):
+            try:
+                raw_body = exc.read()
+                exc.wb_body = raw_body
+            except Exception:
+                raw_body = b""
+        if isinstance(raw_body, bytes):
+            chunks.append(raw_body.decode("utf-8", "replace"))
+        elif isinstance(raw_body, str):
+            chunks.append(raw_body)
+    if isinstance(payload, dict):
+        for key in ("code", "error", "msg", "message"):
+            val = payload.get(key)
+            if val is not None:
+                chunks.append(str(val))
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            for key in ("code", "type", "message", "msg"):
+                val = err_obj.get(key)
+                if val is not None:
+                    chunks.append(str(val))
+        if str(payload.get("code") or "").strip() == "401":
+            status = 401
+        elif str(payload.get("code") or "").strip() == "12153":
+            return True, True
+    combined = " ".join(c for c in chunks if c).lower()
+    if any(tok in combined for tok in ("12153", "revoked", "invalid_grant")):
+        return True, True
+    if status == 401 or "http error 401" in combined or "unauthorized" in combined:
+        return True, False
+    return False, False
+
+
 def fetch_remote_product_config(realm):
     """(ids, meta) from the realm's own product-config endpoint, or None.
 
-    At most two 10s attempts bound the wait: one per desktop UA, because the
-    endpoint sits behind the WAF where a dropped connection is normal, and
-    every caller has a fallback (the desktop cache file, the narrow model
-    endpoint, the bundled snapshot).
+    Iterates over candidate accounts from POOL.representative_candidates(realm,
+    limit=5) (falling back to representative_account when absent). If a
+    candidate hits HTTP 401 or token revocation (12153 / revoked /
+    invalid_grant), it is reported via POOL.mark_catalog_auth_failure(acc,
+    revoked=is_revoked, ttl=300) and rotation advances to the next candidate.
     """
     if realm not in ("intl", "cn") or POOL is None:
         return None
-    account = representative_account(
-        realm=realm, scope=_representative_text_scope())
-    if account is None or not account.access_token:
+    accounts = _catalog_representative_candidates(realm, limit=5)
+    if not accounts:
         log("remote catalog: no usable %s account, skipping" % realm)
         return None
     cfg = wb_accounts.get_realm_config(realm)
@@ -13954,30 +14035,53 @@ def fetch_remote_product_config(realm):
     for candidate_ua in candidates:
         if candidate_ua and candidate_ua not in uas:
             uas.append(candidate_ua)
+    mark_auth_failure = getattr(POOL, "mark_catalog_auth_failure", None)
     last = None
-    for ua in uas:
-        headers = remote_config_headers(account, realm, ua)
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with wb_accounts.urlopen(req, timeout=10, proxy=account.proxy) as resp:
-                payload = json.loads(resp.read().decode("utf-8", "replace"))
-        except Exception as exc:
-            last = exc
-            continue
-        parsed = parse_remote_catalog(payload)
-        if parsed:
-            # Keep the PRO-only map from the same payload; it is what the
-            # scheduler and /v1/models use to keep free accounts off models
-            # the upstream would answer 11158 for.
-            wb_tiers.ingest(realm, payload)
-            # 成功副本落盘留档（catalog/，纯存档；见 persist_remote_catalog）。
-            persist_remote_catalog(realm, payload)
-            # 顺手留一份原始 payload：媒体目录要从 data.models[].tags 里投影，
-            # 而聊天目录那一步会把媒体条目丢掉。留内存（5 分钟 TTL 与目录缓存一致）
-            # 比 dsh 插件再发一次 /v3/config 省一次往返。
-            _catalog_raw[realm] = payload
-            return parsed
-        last = "empty catalogue"
+    for account in accounts:
+        for ua in uas:
+            headers = remote_config_headers(account, realm, ua)
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with wb_accounts.urlopen(req, timeout=10, proxy=account.proxy) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception as exc:
+                last = exc
+                is_auth, is_revoked = _classify_catalog_auth_error(exc=exc)
+                if is_auth:
+                    if callable(mark_auth_failure):
+                        try:
+                            mark_auth_failure(account, revoked=is_revoked, ttl=300)
+                        except Exception as mark_exc:
+                            log("remote catalog: mark_catalog_auth_failure failed (%s)" % mark_exc)
+                    log("remote catalog: %s candidate %s auth failure (revoked=%s), rotating"
+                        % (realm, str(getattr(account, "uid", ""))[:8], is_revoked))
+                    break
+                continue
+            parsed = parse_remote_catalog(payload)
+            if parsed:
+                # Keep the PRO-only map from the same payload; it is what the
+                # scheduler and /v1/models use to keep free accounts off models
+                # the upstream would answer 11158 for.
+                wb_tiers.ingest(realm, payload)
+                # 成功副本落盘留档（catalog/，纯存档；见 persist_remote_catalog）。
+                persist_remote_catalog(realm, payload)
+                # 顺手留一份原始 payload：媒体目录要从 data.models[].tags 里投影，
+                # 而聊天目录那一步会把媒体条目丢掉。留内存（5 分钟 TTL 与目录缓存一致）
+                # 比 dsh 插件再发一次 /v3/config 省一次往返。
+                _catalog_raw[realm] = payload
+                return parsed
+            is_auth, is_revoked = _classify_catalog_auth_error(payload=payload)
+            if is_auth:
+                if callable(mark_auth_failure):
+                    try:
+                        mark_auth_failure(account, revoked=is_revoked, ttl=300)
+                    except Exception as mark_exc:
+                        log("remote catalog: mark_catalog_auth_failure failed (%s)" % mark_exc)
+                last = "auth failure (revoked=%s)" % is_revoked
+                log("remote catalog: %s candidate %s payload auth failure (revoked=%s), rotating"
+                    % (realm, str(getattr(account, "uid", ""))[:8], is_revoked))
+                break
+            last = "empty catalogue"
     log("remote catalog: %s fetch failed (%s)" % (realm, last))
     return None
 
@@ -14078,8 +14182,7 @@ def catalog_daily_pass(now=None):
     """
     done = []
     for realm in catalog_daily_due(now):
-        if POOL is None or representative_account(
-                realm=realm, scope=_representative_text_scope()) is None:
+        if POOL is None or not _catalog_representative_candidates(realm, limit=1):
             continue
         out = refresh_catalog(realm)
         log("catalog daily: %s -> %s" % (realm, out.get("msg")))
@@ -27623,6 +27726,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_tasks_travel(payload)
         if path == "/tasks/streak-bonus":
             return self._route_tasks_streak_bonus(payload)
+        if path == "/tasks/campaigns":
+            return self._route_tasks_campaigns(payload)
         if path == "/scheduler/trigger":
             return self._route_scheduler_trigger(payload)
         if path == "/scheduler/toggle":
@@ -28002,6 +28107,113 @@ class Handler(BaseHTTPRequestHandler):
             "results": results,
             "msg": summary_msg,
             "accounts_count": len(targets)
+        })
+
+    def _route_tasks_campaigns(self, payload):
+        """Run activity center & annual report campaigns for CN personal accounts."""
+        if not POOL:
+            return self._json_panel(200, {
+                "ok": False, "results": [], "total_claimed": 0, "msg": "账号池不可用",
+            })
+        try:
+            import wb_tasks
+            runner = getattr(wb_tasks, "run_activity_campaigns", None)
+        except Exception:
+            runner = None
+        if not callable(runner):
+            return self._json_panel(501, {
+                "ok": False, "results": [], "total_claimed": 0,
+                "msg": "活动中心任务模块不可用",
+            })
+
+        def _is_eligible_cn_personal(acc, require_batch_flags=False):
+            if acc is None:
+                return False
+            if getattr(acc, "realm", "") != "cn":
+                return False
+            if getattr(acc, "is_api_key", False):
+                return False
+            if getattr(acc, "enterprise_id", ""):
+                return False
+            uses_ent = getattr(acc, "uses_enterprise_billing", None)
+            if callable(uses_ent) and uses_ent():
+                return False
+            if require_batch_flags:
+                if getattr(acc, "enabled", True) is False:
+                    return False
+                task_active = getattr(acc, "task_active", None)
+                if callable(task_active):
+                    if not task_active():
+                        return False
+                elif not getattr(acc, "tasks_enabled", True) or getattr(acc, "account_banned", False):
+                    return False
+            return True
+
+        invalidate_tasks_cache()
+        uid = str((payload or {}).get("uid") or "").strip()
+        if uid and uid != "all":
+            target = POOL.get(uid)
+            if not _is_eligible_cn_personal(target, require_batch_flags=False):
+                return self._json_panel(200, {
+                    "ok": False, "results": [], "total_claimed": 0,
+                    "msg": "未找到指定的国内版个人账号",
+                })
+            targets = [target]
+        else:
+            task_accts_fn = getattr(POOL, "task_accounts", None)
+            if callable(task_accts_fn):
+                candidates = task_accts_fn("cn") or []
+            else:
+                candidates = list(getattr(POOL, "accounts", None) or [])
+            targets = [a for a in candidates if _is_eligible_cn_personal(a, require_batch_flags=True)]
+
+        if not targets:
+            return self._json_panel(200, {
+                "ok": False, "results": [], "total_claimed": 0,
+                "msg": "未找到可参与活动任务的国内版个人账号",
+            })
+
+        results = []
+        total_claimed = 0
+        for i, acc in enumerate(targets):
+            uid_str = str(getattr(acc, "uid", "") or "")
+            nick = getattr(acc, "nickname", "") or (uid_str[:8] if uid_str else "?")
+            try:
+                res = runner(acc) or {}
+            except Exception as exc:
+                res = {"ok": False, "campaigns": [], "claimed": 0, "msg": str(exc)}
+            claimed = int(res.get("claimed") or 0)
+            total_claimed += claimed
+            item_ok = res.get("ok") is not False
+            item_msg = str(res.get("msg") or ("完成" if item_ok else "失败"))
+            campaigns = res.get("campaigns")
+            if not isinstance(campaigns, list):
+                campaigns = []
+            results.append({
+                "uid": uid_str,
+                "nickname": nick,
+                "ok": item_ok,
+                "campaigns": campaigns,
+                "claimed": claimed,
+                "msg": item_msg,
+            })
+            add_log_entry(
+                "[任务福利] 账号 [%s] 活动中心与抽奖: %s" % (nick, item_msg),
+                tag="tasks",
+            )
+            if i < len(targets) - 1:
+                time.sleep(0.5)
+
+        if len(results) == 1 and results[0]["msg"]:
+            summary_msg = "%s: %s" % (results[0]["nickname"], results[0]["msg"])
+        else:
+            summary_msg = "共执行 %d 个账号，累计领取 %d 项奖励" % (len(results), total_claimed)
+        return self._json_panel(200, {
+            "ok": True,
+            "results": results,
+            "total_claimed": total_claimed,
+            "msg": summary_msg,
+            "accounts_count": len(results),
         })
 
     def _route_update_check(self):
@@ -30304,6 +30516,11 @@ class Handler(BaseHTTPRequestHandler):
             if payload is None:
                 return
             return self._route_models_probe(payload)
+        if path == "/tasks/campaigns":
+            payload = self._payload_or_error()
+            if payload is None:
+                return
+            return self._route_tasks_campaigns(payload)
         if path == "/notify/config":
             payload = self._payload_or_error()
             if payload is None:
