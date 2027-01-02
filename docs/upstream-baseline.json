@@ -1,7 +1,42 @@
 {
-  "repo": "ithtelab/workbuddy-manager",
-  "last_tag": "v2.19.4",
-  "last_commit_sha": "d55a67862f0a5b8ad88e2a2e34240b1ced6f9870",
-  "updated_at": "2026-12-31",
-  "notes": "Baseline synced through v2.19.4 (billing expiry/frozen credits, midstream rejection/model-busy, token early-expiry recovery, travel validation, Anthropic model metadata)."
+  "schema_version": 2,
+  "updated_at": "2027-01-02",
+  "notes": "5-source tiered reference radar for wb-proxy. Run `python scripts/check-upstream.py` to inspect updates across all sources.",
+  "sources": [
+    {
+      "repo": "niyouqianma/workbuddy2api-hub",
+      "tier": "primary",
+      "role": "同源主线：桌面/CLI版本、Turing X-Device-Token、请求头与核心网关特性",
+      "last_tag": "v2.9.7",
+      "last_commit_sha": "680b7031442a3c7b1e5cca764486390d1fd4bf1a"
+    },
+    {
+      "repo": "ithtelab/workbuddy-manager",
+      "tier": "primary",
+      "role": "工程化对照：账单/冻结/到期口径、流式异常处理、错误码与兼容细节",
+      "last_tag": "v2.19.4",
+      "last_commit_sha": "d55a67862f0a5b8ad88e2a2e34240b1ced6f9870"
+    },
+    {
+      "repo": "88lin/workbuddy-auto-signin",
+      "tier": "secondary",
+      "role": "成长任务标杆：国内版签到、猫猫旅行、盲盒与连登补签接口",
+      "last_tag": "v1.9.0",
+      "last_commit_sha": "66818ae5c0bd84e143fc6471b95355754edabba9"
+    },
+    {
+      "repo": "L0NE-6/WorkBuddy-Daily",
+      "tier": "secondary",
+      "role": "活动雷达：腾讯新上线活动、抽奖奖池码、短信登录码与国际版活跃",
+      "last_tag": "v75",
+      "last_commit_sha": "c5e03d4305479fcbaa82ee15a2ac981545e3d865"
+    },
+    {
+      "repo": "yreidev/workbuddy2api-panel",
+      "tier": "secondary",
+      "role": "独立 Go 路线：HTTPDNS 主备入口、桌面请求头对齐与企业号能力",
+      "last_tag": "v1.16.3-beta.2",
+      "last_commit_sha": "a077fd22ef1566a5f38140988803b4916360874b"
+    }
+  ]
 }

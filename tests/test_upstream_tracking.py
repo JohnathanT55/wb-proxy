@@ -229,6 +229,100 @@ class TestUpstreamTrackerScript(unittest.TestCase):
         self.assertEqual(summary["p0_count"], 1)
         self.assertTrue(summary["has_important_updates"])
 
+    def test_multi_source_diff_error_isolation_render_and_save(self):
+        multi_baseline = {
+            "schema_version": 2,
+            "sources": [
+                {
+                    "repo": "niyouqianma/workbuddy2api-hub",
+                    "tier": "primary",
+                    "role": "同源主线",
+                    "last_tag": "v2.9.6",
+                    "last_commit_sha": "1111aaaa",
+                },
+                {
+                    "repo": "88lin/workbuddy-auto-signin",
+                    "tier": "secondary",
+                    "role": "成长任务",
+                    "last_tag": "v1.9.0",
+                    "last_commit_sha": "2222bbbb",
+                },
+                {
+                    "repo": "broken/deleted-repo",
+                    "tier": "secondary",
+                    "role": "异常测试源",
+                    "last_tag": "v1.0.0",
+                    "last_commit_sha": "3333cccc",
+                },
+            ],
+        }
+
+        def fake_get(path):
+            if "broken/deleted-repo" in path:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO(b""))
+            if "niyouqianma/workbuddy2api-hub/releases" in path:
+                return [
+                    {
+                        "tag_name": "v2.9.7",
+                        "name": "v2.9.7",
+                        "published_at": "2026-12-31T10:00:00Z",
+                        "html_url": "https://github.com/niyouqianma/workbuddy2api-hub/releases/tag/v2.9.7",
+                        "body": "Add Turing X-Device-Token and 5.13 support (#302)",
+                    },
+                    {"tag_name": "v2.9.6", "name": "v2.9.6"},
+                ]
+            if "niyouqianma/workbuddy2api-hub/compare" in path:
+                return {
+                    "status": "ahead",
+                    "ahead_by": 1,
+                    "html_url": "https://github.com/niyouqianma/workbuddy2api-hub/compare/1111...9999",
+                    "files": [{"filename": "backend/wb_identity.py"}],
+                    "commits": [{
+                        "sha": "9999eeee00001111",
+                        "html_url": "https://github.com/niyouqianma/workbuddy2api-hub/commit/9999eeee",
+                        "commit": {"message": "feat: support X-Device-Token (#302)", "author": {"date": "2026-12-31T09:00:00Z"}},
+                    }],
+                }
+            if "88lin/workbuddy-auto-signin/releases" in path:
+                return [{"tag_name": "v1.9.0", "name": "v1.9.0"}]
+            if "88lin/workbuddy-auto-signin/compare" in path:
+                return {"status": "identical", "ahead_by": 0, "files": [], "commits": []}
+            raise AssertionError(path)
+
+        agg = self.mod.collect_multi_source_diff(multi_baseline, fetcher=fake_get)
+        self.assertEqual(agg["source_count"], 3)
+        self.assertEqual(agg["changed_sources"], ["niyouqianma/workbuddy2api-hub"])
+        self.assertEqual(agg["important_sources"], ["niyouqianma/workbuddy2api-hub"])
+        self.assertEqual(agg["failed_sources"], ["broken/deleted-repo"])
+        self.assertTrue(agg["has_important_updates"])
+        self.assertEqual(agg["total_p0"], 1)
+        self.assertNotEqual(agg["state_fingerprint"], "clean")
+
+        md = self.mod.render_multi_markdown(agg)
+        self.assertIn("多源参照仓库变更汇总", md)
+        self.assertIn("niyouqianma/workbuddy2api-hub", md)
+        self.assertIn("`#302`", md)
+        self.assertIn("broken/deleted-repo", md)
+
+        # Filtered run
+        only_88 = self.mod.collect_multi_source_diff(multi_baseline, fetcher=fake_get, source_filter="88lin")
+        self.assertEqual(only_88["source_count"], 1)
+        self.assertFalse(only_88["has_updates"])
+
+        # Save advances only updated healthy source
+        with tempfile.TemporaryDirectory() as td:
+            bpath = os.path.join(td, "baseline.json")
+            saved = self.mod.save_multi_baseline(bpath, multi_baseline, agg)
+            by_repo = {s["repo"]: s for s in saved["sources"]}
+            self.assertEqual(by_repo["niyouqianma/workbuddy2api-hub"]["last_tag"], "v2.9.7")
+            self.assertEqual(by_repo["niyouqianma/workbuddy2api-hub"]["last_commit_sha"], "9999eeee00001111")
+            self.assertEqual(by_repo["88lin/workbuddy-auto-signin"]["last_tag"], "v1.9.0")
+            self.assertEqual(by_repo["broken/deleted-repo"]["last_tag"], "v1.0.0")
+
+        # Watchdog default repos includes both primary sources
+        self.assertIn("niyouqianma/workbuddy2api-hub", wb_watchdog.DEFAULT_GITHUB_REPOS)
+        self.assertIn("ithtelab/workbuddy-manager", wb_watchdog.DEFAULT_GITHUB_REPOS)
+
 
 class TestUpstreamV2129SyncFixes(unittest.TestCase):
     def test_note_success_clears_need_relogin_and_streak(self):

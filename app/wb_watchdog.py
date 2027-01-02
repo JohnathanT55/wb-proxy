@@ -30,11 +30,13 @@ DEFAULT_TARGETS = [
     "https://www.codebuddy.cn/",
 ]
 DEFAULT_GITHUB_REPOS = [
+    "niyouqianma/workbuddy2api-hub",
     "ithtelab/workbuddy-manager",
 ]
 _GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GH_CRITICAL_KEYWORDS = (
-    "11-128", "11140", "12403", "12153", "capacityunit", "风控", "封禁", "渠道校验",
+    "11-128", "11140", "12403", "12153", "12155", "capacityunit",
+    "turing", "x-device-token", "5.13", "风控", "封禁", "渠道校验", "图灵",
 )
 _GH_WARNING_KEYWORDS = (
     "11101", "11102", "6020", "6004", "401", "429", "ua", "user-agent",

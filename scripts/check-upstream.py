@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""check-upstream.py — Track upstream reference repository releases/commits and triage changes for wb-proxy.
+"""check-upstream.py — Multi-source reference repository tracker & triage tool for wb-proxy.
 
-Pure Python stdlib (no third-party dependencies). Works both locally (optionally using `gh auth token`
-or unauthenticated GitHub REST API) and inside GitHub Actions (using `GITHUB_TOKEN`).
+Pure Python stdlib (no third-party dependencies). Supports both legacy single-repo baseline JSON
+and schema_version=2 multi-source radar JSON (`sources: [...]`). Works locally (via `GITHUB_TOKEN`,
+`GH_TOKEN`, `gh auth token`, or unauthenticated GitHub REST API) and in GitHub Actions.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -26,12 +28,14 @@ GITHUB_API = "https://api.github.com"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 P0_KEYWORDS = (
-    "11-128", "11140", "11101", "11102", "12403", "12153", "6020", "6004",
+    "11-128", "11140", "11101", "11102", "12403", "12153", "12155", "6020", "6004",
     "capacityunit", "user-agent", "ua_style", "device_header", "device-token",
-    "x-device", "/v3/config", "/console/chat", "refresh token", "refreshtoken",
+    "x-device-token", "x-device", "turing", "turing-sdk", "cn_linux",
+    "/v3/config", "/console/chat", "refresh token", "refreshtoken",
     "invalid_grant", "billing", "credit", "point", "gzip", "waf", "ban", "risk",
     "fingerprint", "model_identity", "5.11", "5.12", "5.13", "6.0",
-    "风控", "封禁", "渠道校验", "指纹", "资源点",
+    "session_heartbeat", "httpdns",
+    "风控", "封禁", "渠道校验", "指纹", "资源点", "图灵",
 )
 P1_KEYWORDS = (
     "stream", "sse", "tool_call", "tool call", "anthropic", "responses",
@@ -39,29 +43,30 @@ P1_KEYWORDS = (
     "keepalive", "fallback", "modalit", "cross_realm", "cross-realm",
     "concurrency", "in_flight", "timeout", "socks5", "proxy", "trace", "tap",
     "watchdog", "pricing", "quota", "oauth", "login", "skip_tasks", "429",
-    "502", "503", "401", "403", "400",
+    "502", "503", "401", "403", "400", "slow_mode", "inference_direct",
+    "pool_scope", "annual_report", "blind", "buddy",
     "流式", "保活", "需重登", "积分", "补偿", "签到", "限流", "令牌", "续期",
-    "并发", "超时", "工具调用", "模态", "模型映射",
+    "并发", "超时", "工具调用", "模态", "模型映射", "活动码", "抽奖", "年度报告",
 )
-P0_PATH_PREFIXES = ("upstream/",)
-P0_PATH_BASENAMES = ("native_modalities.json", "pricing.json")
+P0_PATH_PREFIXES = ("upstream/", "backend/wb_", "gateway/")
+P0_PATH_BASENAMES = ("native_modalities.json", "pricing.json", "wb_identity.py", "wb_accounts.py", "wb_proxy.py")
 P1_PATH_PREFIXES = ("backend/app/services/", "scripts/")
-P1_PATH_BASENAMES = ("CHANGELOG.md",)
+P1_PATH_BASENAMES = ("CHANGELOG.md", "wb_tasks.py")
 LOW_ONLY_PREFIXES = ("frontend/", "web/", "ui/", "deploy/", "nginx/", "docker-monitor/", "docs/")
 
 TARGET_MAPPINGS = [
-    (("user-agent", "ua_style", "device_header", "x-device", "5.11", "5.12", "5.13", "version", "/v3/config", "12403"),
+    (("user-agent", "ua_style", "device_header", "x-device", "turing", "cn_linux", "5.11", "5.12", "5.13", "version", "/v3/config", "12403", "httpdns"),
      "app/wb_identity.py"),
     (("11-128", "11101", "6020", "stream", "sse", "tool_call", "tool call", "anthropic", "responses",
-      "gzip", "/console/chat", "model_identity", "timeout", "compat", "max_tokens", "image"),
+      "gzip", "/console/chat", "model_identity", "timeout", "compat", "max_tokens", "image", "inference_direct", "pool_scope"),
      "app/wb_proxy.py / app/wb_compat.py"),
-    (("capacityunit", "credit", "billing", "11140", "12153", "refresh", "oauth", "login", "risk", "401", "ban", "keepalive", "6004"),
+    (("capacityunit", "credit", "billing", "11140", "12153", "12155", "refresh", "oauth", "login", "risk", "401", "ban", "keepalive", "6004", "session_heartbeat"),
      "app/wb_accounts.py / app/wb_scheduler.py / app/wb_account_risk.py"),
-    (("compensation", "checkin", "check-in", "travel", "school", "skip_tasks", "trial", "region"),
+    (("compensation", "checkin", "check-in", "travel", "school", "skip_tasks", "trial", "region", "annual_report", "活动码", "抽奖", "buddy"),
      "app/wb_tasks.py / app/wb_region.py"),
     (("modalit", "11102", "fallback", "pricing", "catalog", "native_modalities"),
      "app/native_modalities.json / app/wb_model_recovery.py"),
-    (("concurrency", "in_flight", "cross_realm", "cross-realm", "socks5", "watchdog", "tap"),
+    (("concurrency", "in_flight", "cross_realm", "cross-realm", "socks5", "watchdog", "tap", "slow_mode"),
      "app/wb_settings.py / app/wb_watchdog.py / app/wb_tap.py"),
 ]
 
@@ -92,7 +97,7 @@ def github_get_json(path, token=""):
     url = path if path.startswith("http") else f"{GITHUB_API}{path}"
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "wb-proxy-upstream-tracker/1.0",
+        "User-Agent": "wb-proxy-upstream-tracker/2.0",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if token:
@@ -104,6 +109,11 @@ def github_get_json(path, token=""):
 
 def _norm_tag(tag):
     return str(tag or "").strip()
+
+
+def _escape_issue_refs(text):
+    """Wrap bare #123 in backticks so GitHub does not auto-link to this repo."""
+    return re.sub(r"(?<![A-Za-z0-9_/`])#(\d+)", r"`#\1`", str(text or ""))
 
 
 def classify_change(text, files=None):
@@ -125,7 +135,7 @@ def classify_change(text, files=None):
 
     if p0_hits or path_p0:
         priority = "P0"
-        reasons = sorted(set(p0_hits[:5] + (["upstream/*"] if path_p0 else [])))
+        reasons = sorted(set(p0_hits[:5] + (["core-path"] if path_p0 else [])))
     elif p1_hits or path_p1:
         priority = "P1"
         reasons = sorted(set(p1_hits[:5] + ([os.path.basename(path_p1[0])] if path_p1 else [])))
@@ -153,12 +163,15 @@ def classify_change(text, files=None):
 
 
 def collect_upstream_diff(baseline, fetcher=None, token=""):
+    """Collect releases, commits, and triage summary for a single reference repository."""
     repo = str(baseline.get("repo") or "ithtelab/workbuddy-manager").strip()
     if not REPO_RE.fullmatch(repo):
         raise ValueError(f"invalid GitHub repo: {repo!r}")
 
     last_tag = _norm_tag(baseline.get("last_tag"))
     last_sha = str(baseline.get("last_commit_sha") or "").strip()
+    tier = str(baseline.get("tier") or "primary").strip()
+    role = str(baseline.get("role") or "").strip()
     get_json = fetcher or (lambda p: github_get_json(p, token=token))
 
     # 1. Releases
@@ -191,7 +204,7 @@ def collect_upstream_diff(baseline, fetcher=None, token=""):
     latest_sha = last_sha
     compare_status = "unknown"
     total_ahead = 0
-    compare_url = f"https://github.com/{repo}/commits/main"
+    compare_url = f"https://github.com/{repo}/commits"
 
     compare_data = None
     if last_sha:
@@ -227,7 +240,6 @@ def collect_upstream_diff(baseline, fetcher=None, token=""):
                 "triage": triage,
             })
     else:
-        # Fallback: inspect recent default-branch commits if baseline SHA is absent or rewritten.
         recent = get_json(f"/repos/{repo}/commits?per_page=20")
         compare_status = "fallback_recent"
         if isinstance(recent, list) and recent:
@@ -275,6 +287,10 @@ def collect_upstream_diff(baseline, fetcher=None, token=""):
 
     return {
         "repo": repo,
+        "tier": tier,
+        "role": role,
+        "ok": True,
+        "error": "",
         "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "baseline_tag": last_tag,
         "baseline_sha": last_sha,
@@ -297,12 +313,97 @@ def collect_upstream_diff(baseline, fetcher=None, token=""):
     }
 
 
-def _escape_issue_refs(text):
-    """Wrap bare #123 in backticks so GitHub does not auto-link to this repo."""
-    return re.sub(r"(?<![A-Za-z0-9_/`])#(\d+)", r"`#\1`", str(text or ""))
+def normalize_sources(baseline):
+    """Return a list of source baseline dicts from either v2 multi-source or legacy single-repo JSON."""
+    if not isinstance(baseline, dict):
+        return []
+    if isinstance(baseline.get("sources"), list):
+        return [dict(s) for s in baseline["sources"] if isinstance(s, dict) and s.get("repo")]
+    if baseline.get("repo"):
+        return [dict(baseline)]
+    return []
+
+
+def collect_multi_source_diff(baseline, fetcher=None, token="", source_filter=""):
+    """Collect and aggregate diffs across all configured reference sources with per-source error isolation."""
+    sources = normalize_sources(baseline)
+    needle = str(source_filter or "").strip().lower()
+    if needle:
+        sources = [s for s in sources if needle in str(s.get("repo") or "").lower()]
+
+    checked_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    results = []
+    for src in sources:
+        repo = str(src.get("repo") or "").strip()
+        try:
+            res = collect_upstream_diff(src, fetcher=fetcher, token=token)
+            results.append(res)
+        except Exception as exc:
+            results.append({
+                "repo": repo,
+                "tier": str(src.get("tier") or "secondary"),
+                "role": str(src.get("role") or ""),
+                "ok": False,
+                "error": str(exc)[:300],
+                "checked_at": checked_at,
+                "baseline_tag": _norm_tag(src.get("last_tag")),
+                "baseline_sha": str(src.get("last_commit_sha") or "").strip(),
+                "latest_tag": _norm_tag(src.get("last_tag")),
+                "latest_sha": str(src.get("last_commit_sha") or "").strip(),
+                "latest_short_sha": str(src.get("last_commit_sha") or "")[:8],
+                "compare_status": "error",
+                "compare_url": f"https://github.com/{repo}",
+                "ahead_by": 0,
+                "has_updates": False,
+                "has_important_updates": False,
+                "new_releases": [],
+                "commits": [],
+                "p0_count": 0,
+                "p1_count": 0,
+                "low_count": 0,
+                "changed_files": [],
+                "file_triage": {"priority": "Low", "reasons": [], "targets": []},
+                "suggested_targets": [],
+            })
+
+    changed_sources = [r["repo"] for r in results if r.get("has_updates")]
+    important_sources = [r["repo"] for r in results if r.get("has_important_updates")]
+    failed_sources = [r["repo"] for r in results if not r.get("ok")]
+
+    fp_parts = sorted(
+        f"{r['repo']}:{r.get('latest_tag') or '-'}:{r.get('latest_short_sha') or '-'}"
+        for r in results
+        if r.get("has_updates")
+    )
+    state_fingerprint = hashlib.sha1("|".join(fp_parts).encode("utf-8")).hexdigest()[:12] if fp_parts else "clean"
+
+    suggested_targets = []
+    for r in results:
+        for tgt in r.get("suggested_targets") or []:
+            if tgt not in suggested_targets:
+                suggested_targets.append(tgt)
+
+    return {
+        "schema_version": 2,
+        "checked_at": checked_at,
+        "source_count": len(results),
+        "changed_sources": changed_sources,
+        "important_sources": important_sources,
+        "failed_sources": failed_sources,
+        "has_updates": bool(changed_sources),
+        "has_important_updates": bool(important_sources),
+        "total_new_releases": sum(len(r.get("new_releases") or []) for r in results),
+        "total_p0": sum(int(r.get("p0_count") or 0) for r in results),
+        "total_p1": sum(int(r.get("p1_count") or 0) for r in results),
+        "total_low": sum(int(r.get("low_count") or 0) for r in results),
+        "state_fingerprint": state_fingerprint,
+        "suggested_targets": suggested_targets,
+        "sources": results,
+    }
 
 
 def render_markdown(summary):
+    """Render Markdown report for a single reference repository summary."""
     repo = summary["repo"]
     lines = [
         f"# 参照仓库变更追踪（`{repo}`）",
@@ -385,6 +486,99 @@ def render_markdown(summary):
     return "\n".join(lines)
 
 
+def render_multi_markdown(agg):
+    """Render an aggregated Markdown report across all configured reference sources."""
+    lines = [
+        "# 多源参照仓库变更汇总",
+        "",
+        f"- **检查时间（UTC）**：`{agg['checked_at']}`",
+        f"- **监控源总数**：`{agg['source_count']}`（有更新 `{len(agg['changed_sources'])}` · 需关注 `{len(agg['important_sources'])}` · 异常 `{len(agg['failed_sources'])}`）",
+        f"- **新增概览**：Release `{agg['total_new_releases']}` · P0 高优 `{agg['total_p0']}` · P1 建议看 `{agg['total_p1']}` · Low `{agg['total_low']}`",
+        "",
+        "## 各参照源状态总览",
+        "| 级别 | 参照仓库 | 关注领域 | 基线 -> 最新 | 变动统计 | 状态 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+
+    for s in agg["sources"]:
+        repo = s["repo"]
+        tier_lbl = "主源" if s.get("tier") == "primary" else "辅源"
+        role = (s.get("role") or "-").replace("|", "\\|")
+        base_lbl = f"`{s.get('baseline_tag') or '-'}` (`{(s.get('baseline_sha') or '-')[:7]}`)"
+        latest_lbl = f"`{s.get('latest_tag') or '-'}` (`{s.get('latest_short_sha') or '-'}`)"
+        if not s.get("ok"):
+            stat_txt = "-"
+            state_txt = "拉取失败"
+        elif not s.get("has_updates"):
+            stat_txt = "无变化"
+            state_txt = "已同步"
+        else:
+            stat_txt = f"Rel {len(s.get('new_releases') or [])} / +{s.get('ahead_by', 0)} (P0:{s.get('p0_count', 0)} P1:{s.get('p1_count', 0)})"
+            state_txt = "**高优关注**" if s.get("has_important_updates") else "低优变动"
+        lines.append(f"| {tier_lbl} | [`{repo}`](https://github.com/{repo}) | {role} | {base_lbl} -> {latest_lbl} | {stat_txt} | {state_txt} |")
+
+    lines.append("")
+
+    if not agg["has_updates"] and not agg["failed_sources"]:
+        lines.append("全部参照仓库相对当前基线均无新发布或新提交，无需操作。")
+        return "\n".join(lines) + "\n"
+
+    if agg["suggested_targets"]:
+        lines.append("## 建议优先排查的 `wb-proxy` 文件")
+        for tgt in agg["suggested_targets"]:
+            lines.append(f"- `{tgt}`")
+        lines.append("")
+
+    for s in agg["sources"]:
+        if not s.get("ok"):
+            lines.extend([
+                f"## [异常] `{s['repo']}`",
+                f"- 拉取失败：`{s.get('error')}`",
+                "",
+            ])
+            continue
+        if not s.get("has_updates"):
+            continue
+        lines.extend([
+            f"## [`{s['repo']}`](https://github.com/{s['repo']})（{s.get('role') or s.get('tier')}）",
+            f"- 对比链接：{s['compare_url']}（新增 `{s['ahead_by']}` 提交，P0 `{s['p0_count']}` · P1 `{s['p1_count']}` · Low `{s['low_count']}`）",
+            "",
+        ])
+        for rel in s.get("new_releases") or []:
+            tri = rel["triage"]
+            lines.append(f"### Release [{rel['tag']}]({rel['url']}) — `{tri['priority']}`（{rel['published_at'][:10]}）")
+            if tri["reasons"]:
+                lines.append(f"- 命中标签：`{', '.join(tri['reasons'])}`")
+            if tri["targets"]:
+                lines.append(f"- 对应 `wb-proxy`：`{', '.join(tri['targets'])}`")
+            body = _escape_issue_refs((rel.get("body") or "").strip())
+            if body:
+                snippet = body if len(body) <= 1200 else body[:1200].rstrip() + "\n...（已截断）"
+                lines.extend(["", "<details><summary>Release Notes 摘要</summary>", "", snippet, "", "</details>"])
+            lines.append("")
+
+        imp = [c for c in s.get("commits") or [] if c["triage"]["priority"] in ("P0", "P1")]
+        if imp:
+            lines.append("| 优先级 | Commit | 说明 | 命中词 | 对应 `wb-proxy` |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for c in imp[:20]:
+                subj = _escape_issue_refs(c["subject"]).replace("|", "\\|")
+                reasons = ", ".join(c["triage"]["reasons"])
+                targets = ", ".join(c["triage"]["targets"])
+                lines.append(f"| **{c['triage']['priority']}** | [`{c['sha']}`]({c['url']}) | {subj} | `{reasons}` | `{targets}` |")
+            lines.append("")
+
+    lines.extend([
+        "---",
+        "审查/移植完成后，可在本地执行以下命令推进全部基线，避免重复提醒：",
+        "```bash",
+        "python scripts/check-upstream.py --update-baseline",
+        "```",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def load_baseline(path):
     if not os.path.isfile(path):
         return {"repo": "ithtelab/workbuddy-manager", "last_tag": "", "last_commit_sha": ""}
@@ -393,6 +587,7 @@ def load_baseline(path):
 
 
 def save_baseline(path, baseline, summary):
+    """Save single-repo baseline (legacy helper kept for backward compatibility)."""
     updated = dict(baseline)
     if summary.get("latest_tag"):
         updated["last_tag"] = summary["latest_tag"]
@@ -406,9 +601,38 @@ def save_baseline(path, baseline, summary):
     return updated
 
 
+def save_multi_baseline(path, baseline, agg):
+    """Advance tag/SHA in a multi-source baseline JSON for every successfully checked source."""
+    if not isinstance(baseline.get("sources"), list):
+        first = (agg.get("sources") or [None])[0]
+        if first and first.get("ok"):
+            return save_baseline(path, baseline, first)
+        return baseline
+    by_repo = {r["repo"]: r for r in (agg.get("sources") or []) if r.get("ok")}
+    updated = dict(baseline)
+    new_sources = []
+    for src in baseline["sources"]:
+        item = dict(src)
+        res = by_repo.get(item.get("repo"))
+        if res and res.get("has_updates"):
+            if res.get("latest_tag"):
+                item["last_tag"] = res["latest_tag"]
+            if res.get("latest_sha"):
+                item["last_commit_sha"] = res["latest_sha"]
+        new_sources.append(item)
+    updated["sources"] = new_sources
+    updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(updated, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    return updated
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Track upstream reference repository changes for wb-proxy.")
+    parser = argparse.ArgumentParser(description="Track reference repositories for wb-proxy.")
     parser.add_argument("--baseline", default=DEFAULT_BASELINE, help="Path to upstream-baseline.json")
+    parser.add_argument("--source", default="", help="Optional substring filter for a single source repo")
     parser.add_argument("--output", default="", help="Write Markdown report to file (default: stdout)")
     parser.add_argument("--json-out", default="", help="Write JSON summary to file")
     parser.add_argument("--update-baseline", action="store_true", help="Advance baseline JSON to latest observed tag/SHA")
@@ -417,26 +641,42 @@ def main(argv=None):
 
     baseline = load_baseline(args.baseline)
     token = resolve_token()
+
+    if isinstance(baseline.get("sources"), list):
+        agg = collect_multi_source_diff(baseline, token=token, source_filter=args.source)
+        report = render_multi_markdown(agg)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(report)
+        else:
+            sys.stdout.write(report)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump(agg, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+        if args.update_baseline and agg.get("has_updates"):
+            save_multi_baseline(args.baseline, baseline, agg)
+            sys.stderr.write(f"Updated {args.baseline} ({len(agg['changed_sources'])} source(s) advanced)\n")
+        if args.fail_on_important and agg.get("has_important_updates"):
+            return 2
+        return 0
+
     summary = collect_upstream_diff(baseline, token=token)
     report = render_markdown(summary)
-
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(report)
     else:
         sys.stdout.write(report)
-
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(summary, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
-
     if args.update_baseline and summary.get("has_updates"):
         save_baseline(args.baseline, baseline, summary)
         sys.stderr.write(
             f"Updated {args.baseline} -> tag={summary['latest_tag']} sha={summary['latest_short_sha']}\n"
         )
-
     if args.fail_on_important and summary.get("has_important_updates"):
         return 2
     return 0
