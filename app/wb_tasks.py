@@ -13,6 +13,7 @@
 4. 严格遵守 >= 1.0s 防风控间隔，并使用 wb_fingerprint 的稳定设备指纹。
 """
 import json
+import os
 import re
 import time
 import urllib.error
@@ -754,6 +755,62 @@ def report_events(account, events, base=None):
         return False
 
 
+def has_buddy_from_status(data):
+    """Determine whether an account has a Buddy without false negatives (#76).
+
+    ``buddy_visible=False`` is only the PC client's UI preference for hiding
+    the Buddy popup, NOT proof that the account has no Buddy. Only an explicit
+    ``has_buddy=False`` without positive Buddy indicators means no Buddy.
+    """
+    if not isinstance(data, dict):
+        return True
+    if data.get("has_buddy") is True:
+        return True
+    if data.get("buddy_visible") is True:
+        return True
+    buddy_id = data.get("buddy_id")
+    if buddy_id not in (None, "", 0, "0", False):
+        return True
+    if isinstance(data.get("buddy"), dict) and data.get("buddy"):
+        return True
+    if isinstance(data.get("buddies"), list) and len(data.get("buddies")) > 0:
+        return True
+    if data.get("has_buddy") is False:
+        return False
+    return True
+
+
+def fetch_buddy_visibility(account):
+    """Query ``/v2/activity/growth/buddy/visible`` without false negatives (#76).
+
+    Fails open (``has_buddy=True``) on transport/HTTP errors so a transient
+    probe failure never skips an arrived travel reward.
+    """
+    if getattr(account, "is_enterprise", lambda: False)():
+        return {"ok": True, "has_buddy": False, "buddy_visible": None, "data": {}}
+    req = urllib.request.Request(
+        CHAT_BASE + "/v2/activity/growth/buddy/visible",
+        headers=account.headers("chat"),
+    )
+    try:
+        with _accounts.urlopen(req, timeout=10,
+                               proxy=getattr(account, "proxy", "")) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        _log(f"buddy/visible query failed: {_sanitize_activity_text(exc)}")
+        return {"ok": False, "has_buddy": True, "buddy_visible": None, "data": {}}
+    code = d.get("code") if isinstance(d, dict) else None
+    if code not in (None, 0, 200, "0", "200"):
+        return {"ok": False, "has_buddy": True, "buddy_visible": None, "data": {}}
+    vd = d.get("data") if isinstance(d.get("data"), dict) else {}
+    return {
+        "ok": True,
+        "has_buddy": has_buddy_from_status(vd),
+        "buddy_visible": vd.get("buddy_visible"),
+        "data": vd,
+    }
+
+
 def _travel_status(account):
     req = urllib.request.Request(CHAT_BASE + "/activity/growth/buddy/travel/status",
                                  headers=account.headers("chat"))
@@ -767,6 +824,8 @@ def _travel_status(account):
             return {"state": "setup_required", "agreed": False}
         if d.get("active") is False or data.get("active") is False or data.get("enabled") is False:
             return {"state": "unavailable", "active": False}
+        if not data.get("state") and not has_buddy_from_status(data):
+            return {"state": "no_buddy", "has_buddy": False}
         return data
 
 
@@ -814,10 +873,14 @@ def _travel_depart(account, lid):
         return None, str(exc)
 
 
-def do_cat_travel(account):
+def do_cat_travel(account, check_visible=False):
     """检查并执行猫猫旅行 (领奖 / 派出)。"""
     if getattr(account, "is_enterprise", lambda: False)():
         return {"ok": True, "action": "skip", "msg": "企业版账号无成长体系，跳过"}
+    if check_visible:
+        vis = fetch_buddy_visibility(account)
+        if vis.get("ok") and vis.get("has_buddy") is False:
+            return {"ok": True, "action": "no_buddy", "msg": "账号暂无 Buddy，跳过猫猫旅行"}
     headers = account.headers("chat")
     # 1. 查询状态
     try:
@@ -826,6 +889,8 @@ def do_cat_travel(account):
         return {"ok": False, "msg": f"查询旅行状态失败: {exc}"}
 
     state = str(st.get("state") or "").strip().lower()
+    if state == "no_buddy" and not has_buddy_from_status(st):
+        return {"ok": True, "action": "no_buddy", "msg": "账号暂无 Buddy，跳过猫猫旅行"}
     if state == "setup_required":
         return {"ok": False, "action": "setup", "msg": "请先在官方 WorkBuddy 客户端同意协议并完成猫猫领养"}
     if state == "unavailable":
@@ -1847,6 +1912,812 @@ def run_campaign_tasks(account, claim=True):
             "available": available, "failed": failed}
 
 
+# ---------------------------------------------------------------------------
+# 活动中心自动发现、年度报告活动 (annual_report) 与奖池去重抽奖
+# 参考并致谢 L0NE-6/WorkBuddy-Daily (v70 / v71 / v75)
+# ---------------------------------------------------------------------------
+ACTIVITY_PORTAL_BASE = WEB_BASE
+ACTIVITY_PORTAL_TIMEOUT = 15
+ANNUAL_REPORT_CAMPAIGN = "campaign_annual_2026"
+ANNUAL_REPORT_TASK = "annual_report"
+ANNUAL_REPORT_EVENT_CODE = "annual_report_completed"
+ANNUAL_REPORT_RETRY_GAP = 1.0
+ANNUAL_REPORT_HEADERS = {
+    "X-Domain": "www.workbuddy.cn",
+    "X-Product": "WorkBuddy",
+    "X-Client-Platform": "mobile",
+}
+CAMPAIGN_CENTER_DEFAULT_CODES = ("campaign_annual_2026", "campaign_202612")
+CAMPAIGN_PAID_TITLE_HINTS = ("开通", "升级", "加购", "付费", "购买", "续费", "会员")
+CAMPAIGN_LOTTERY_POOLS = {
+    "campaign_202612": ("campaign_202612_year", "campaign_202612_month"),
+}
+_CAMPAIGN_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CN_PERSONAL_ONLY_MSG = "仅国内版个人账号适用，已跳过"
+_EMAIL_MASK_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_BEARER_MASK_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
+_JWT_MASK_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
+
+
+def _sanitize_activity_text(text, max_len=120):
+    """Redact tokens and email addresses before logging or returning messages."""
+    s = str(text or "")
+    s = _BEARER_MASK_RE.sub(r"\1***", s)
+    s = _JWT_MASK_RE.sub("***", s)
+    s = _EMAIL_MASK_RE.sub("***", s)
+    return s[:max_len]
+
+
+def _is_cn_personal_account(account):
+    """True strictly for CN personal OAuth accounts (no intl/enterprise/API-key)."""
+    if account is None:
+        return False
+    if getattr(account, "realm", "") != "cn":
+        return False
+    if getattr(account, "is_api_key", False):
+        return False
+    if getattr(account, "enterprise_id", None):
+        return False
+    is_ent = getattr(account, "is_enterprise", None)
+    if callable(is_ent) and is_ent():
+        return False
+    uses_ent = getattr(account, "uses_enterprise_billing", None)
+    if callable(uses_ent) and uses_ent():
+        return False
+    return True
+
+
+def _campaign_code_ok(value):
+    return bool(_CAMPAIGN_CODE_RE.fullmatch(str(value or "").strip()))
+
+
+def _campaign_in_period(payload):
+    """Read ``in_period`` from ``/portal/activity/config`` (nested or flat)."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    cfg = data.get("config") if isinstance(data.get("config"), dict) else data
+    if "in_period" not in cfg:
+        return None
+    return bool(cfg.get("in_period"))
+
+
+def _campaign_task_is_paid(task):
+    """Paid/membership campaign tasks are strictly read-only skipped."""
+    if not isinstance(task, dict):
+        return True
+    if str(task.get("claim_mode") or "").strip().lower() == "auto":
+        return True
+    if str(task.get("mutex_group") or "").strip().lower() == "paid_once":
+        return True
+    title = str(task.get("title") or "")
+    return any(hint in title for hint in CAMPAIGN_PAID_TITLE_HINTS)
+
+
+def _campaign_lottery_pools(campaign_code):
+    """Return lottery pool codes for ``campaign_code`` (defaults to itself)."""
+    pools = CAMPAIGN_LOTTERY_POOLS.get(campaign_code)
+    if not pools:
+        return (campaign_code,)
+    valid = tuple(p for p in pools if _campaign_code_ok(p))
+    return valid or (campaign_code,)
+
+
+def _activity_portal_headers(account, extra=None):
+    headers = {}
+    if hasattr(account, "headers"):
+        try:
+            base_hdrs = account.headers("chat") or {}
+            if base_hdrs.get("Authorization"):
+                headers["Authorization"] = base_hdrs["Authorization"]
+        except Exception:
+            pass
+    if "Authorization" not in headers and getattr(account, "access_token", ""):
+        headers["Authorization"] = "Bearer " + str(account.access_token)
+    if getattr(account, "uid", ""):
+        headers["X-User-Id"] = str(account.uid)
+    headers["Accept"] = "application/json, text/plain, */*"
+    headers["User-Agent"] = WEB_UA
+    headers.update(ANNUAL_REPORT_HEADERS)
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _activity_portal_req(account, method, path, body=None, retries=2,
+                         timeout=ACTIVITY_PORTAL_TIMEOUT, extra_headers=None,
+                         full_url=None):
+    """Call ``www.workbuddy.cn/portal/activity/*`` using stdlib with timeout <= 15s."""
+    bounded_timeout = max(
+        1, min(ACTIVITY_PORTAL_TIMEOUT, int(timeout or ACTIVITY_PORTAL_TIMEOUT))
+    )
+    url = full_url if full_url else (ACTIVITY_PORTAL_BASE + "/portal/activity" + path)
+    data = None
+    headers = _activity_portal_headers(account, extra=extra_headers)
+    if method != "GET":
+        payload_obj = {} if body is None else body
+        data = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    max_attempts = max(1, int(retries or 1)) if method == "GET" else 1
+    last_err = ""
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with _accounts.urlopen(
+                req, timeout=bounded_timeout, proxy=getattr(account, "proxy", "")
+            ) as resp:
+                raw = resp.read()
+                status = int(getattr(resp, "status", 200) or 200)
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                parsed = {}
+            return status, parsed if isinstance(parsed, dict) else {}
+        except urllib.error.HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            raw = b""
+            try:
+                raw = exc.read(1000)
+            except Exception:
+                pass
+            try:
+                parsed = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+            except Exception:
+                parsed = {}
+            return status, parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:
+            last_err = _sanitize_activity_text(exc, 120)
+            if attempt + 1 < max_attempts:
+                continue
+    _log(f"activity portal request failed: {method} {path}: {last_err}")
+    return 0, {"_error": last_err}
+
+
+def _campaign_banner_codes(account):
+    """Auto-discover campaign codes from ``/v2/activity/workbuddy/banner``."""
+    if not _is_cn_personal_account(account):
+        return []
+    status, payload = _activity_portal_req(
+        account,
+        "GET",
+        "/v2/activity/workbuddy/banner",
+        retries=1,
+        timeout=10,
+        extra_headers={"X-Client-Platform": "miniprogram"},
+        full_url=ACTIVITY_PORTAL_BASE + "/v2/activity/workbuddy/banner",
+    )
+    if status != 200 or payload.get("code") != 0:
+        return []
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    codes = []
+
+    def _add(val):
+        s = str(val or "").strip()
+        if _campaign_code_ok(s) and s not in codes:
+            codes.append(s)
+
+    _add(data.get("activity_id"))
+    _add(data.get("activity_code"))
+    action = data.get("action")
+    if isinstance(action, dict):
+        for key in ("url", "fallback_url"):
+            link = action.get(key)
+            if not isinstance(link, str) or "activity_code=" not in link:
+                continue
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            except Exception:
+                continue
+            for val in qs.get("activity_code") or []:
+                _add(val)
+    return codes
+
+
+def discover_activity_campaigns(account, extra_codes=None):
+    """Discover activity center campaign codes (defaults + env + banner).
+
+    Deduplicates while preserving order. Strictly CN personal accounts only.
+    """
+    if not _is_cn_personal_account(account):
+        return []
+    codes = []
+
+    def _add(val):
+        s = str(val or "").strip()
+        if _campaign_code_ok(s) and s not in codes:
+            codes.append(s)
+
+    for code in CAMPAIGN_CENTER_DEFAULT_CODES:
+        _add(code)
+    raw_env = (os.environ.get("WORKBUDDY_CAMPAIGN_CODES") or "").strip()
+    if raw_env:
+        for item in re.split(r"[,\s]+", raw_env):
+            _add(item)
+    if extra_codes:
+        for item in extra_codes:
+            _add(item)
+    for code in _campaign_banner_codes(account):
+        _add(code)
+    return codes
+
+
+def _campaign_agree(account, campaign_code):
+    """POST ``/portal/activity/agreement`` to accept campaign agreement."""
+    st, payload = _activity_portal_req(
+        account, "POST", "/agreement", {"activity_code": campaign_code}
+    )
+    ok = st == 200 and payload.get("code") in (0, None)
+    if not ok:
+        _log(
+            f"activity agreement failed [{campaign_code}]: "
+            f"HTTP {st} code={payload.get('code')}"
+        )
+    return ok
+
+
+def _draw_one_lottery_ticket(account, campaign_code, pool):
+    """Draw a single wheel ticket with idempotent ``client_token`` retries."""
+    draw_body = {"client_token": str(uuid.uuid4()), "activity_code": pool}
+    agree_retry = True
+    busy_retry = True
+    while True:
+        st, res = _activity_portal_req(
+            account, "POST", "/lottery/wheel/draw", draw_body
+        )
+        code = res.get("code")
+        if code in (12330, 12352) and agree_retry:
+            agree_retry = False
+            agreed = _campaign_agree(account, pool)
+            if not agreed and pool != campaign_code:
+                agreed = _campaign_agree(account, campaign_code)
+            if agreed:
+                continue
+            return "stop", None, 0
+        if code in (12337, 12338) and busy_retry:
+            busy_retry = False
+            if ANNUAL_REPORT_RETRY_GAP > 0:
+                time.sleep(ANNUAL_REPORT_RETRY_GAP)
+            continue
+        if st == 200 and code in (0, None):
+            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            prize_name = _sanitize_activity_text(
+                data.get("prize_name") or data.get("name") or "活动奖品", 80
+            )
+            raw_credit = (
+                data.get("credit_amount")
+                if data.get("credit_amount") is not None
+                else data.get("credit")
+            )
+            credit_amount = _safe_int(raw_credit, 0)
+            bal_raw = data.get("balance_after")
+            bal_after = _safe_int(bal_raw, 0) if bal_raw is not None else None
+            return (
+                "ok",
+                {"pool": pool, "prize": prize_name, "credit": credit_amount},
+                bal_after,
+            )
+        if st == 404 or code in (12331, 12332, 12333, 12334, 12354, 12302):
+            _log(f"activity lottery stopped [{pool}]: HTTP {st} code={code}")
+            return "stop", None, 0
+        err_detail = _sanitize_activity_text(
+            res.get("msg") or res.get("message") or res.get("_error") or "", 60
+        )
+        _log(
+            f"activity lottery draw failed [{pool}]: "
+            f"HTTP {st} code={code} {err_detail}"
+        )
+        return "stop", None, 0
+
+
+def run_campaign_lottery(account, campaign_code, pool_codes=None,
+                         drawn_pools=None, max_draws=5):
+    """Execute activity lottery draws across pool codes with deduplication.
+
+    Supports multi-pool campaigns (e.g. ``campaign_202612`` ->
+    ``campaign_202612_year`` / ``campaign_202612_month``), degrades HTTP 400
+    ``code=1`` (invalid pool code) cleanly to no-pool info without warnings,
+    and skips pools already recorded in ``drawn_pools``.
+    """
+    if not _is_cn_personal_account(account):
+        return {
+            "ok": True,
+            "skipped": True,
+            "campaign": campaign_code,
+            "pools_checked": [],
+            "drawn": 0,
+            "prizes": [],
+            "credit": 0,
+            "msg": _CN_PERSONAL_ONLY_MSG,
+        }
+    if pool_codes is not None:
+        pools = tuple(p for p in pool_codes if _campaign_code_ok(p))
+    else:
+        pools = _campaign_lottery_pools(campaign_code)
+
+    seen = drawn_pools if drawn_pools is not None else set()
+    pools_checked = []
+    prizes = []
+    drawn = 0
+    total_credit = 0
+    auth_failed = False
+
+    for pool in pools:
+        if pool in seen:
+            continue
+        seen.add(pool)
+        pools_checked.append(pool)
+        q = "?activity_code=" + urllib.parse.quote(pool, safe="")
+        st, pf = _activity_portal_req(account, "GET", "/lottery/profile" + q)
+        if st in (401, 403):
+            auth_failed = True
+            _log(f"activity lottery profile denied [{pool}]: HTTP {st}")
+            continue
+        code = pf.get("code")
+        if st == 404 or code in (12331, 12302):
+            continue
+        if st == 400 and code == 1:
+            # Pool code is not a lottery pool; degrade quietly to info.
+            continue
+        if not (st == 200 and code in (0, None)):
+            _log(f"activity lottery profile failed [{pool}]: HTTP {st} code={code}")
+            continue
+        chances = ((pf.get("data") or {}).get("chances") or {})
+        balance = _safe_int(chances.get("balance"), 0)
+        if balance <= 0:
+            continue
+        draws_allowed = min(balance, max(1, int(max_draws or 1)))
+        for _ in range(draws_allowed):
+            outcome, prize_info, bal_after = _draw_one_lottery_ticket(
+                account, campaign_code, pool
+            )
+            if outcome != "ok" or not prize_info:
+                break
+            drawn += 1
+            total_credit += prize_info["credit"]
+            prizes.append(prize_info)
+            if bal_after is not None and bal_after <= 0:
+                break
+
+    if prizes:
+        names = ", ".join(p["prize"] for p in prizes)
+        msg = f"抽奖 {drawn} 次成功（{names}）"
+    elif auth_failed:
+        msg = "抽奖查询鉴权失败"
+    else:
+        msg = "无可用抽奖次数"
+    return {
+        "ok": (not auth_failed) or drawn > 0,
+        "skipped": False,
+        "campaign": campaign_code,
+        "pools_checked": pools_checked,
+        "drawn": drawn,
+        "prizes": prizes,
+        "credit": total_credit,
+        "msg": msg,
+    }
+
+
+def run_annual_report_campaign(account, drawn_pools=None, tasks_payload=None):
+    """Run the 2026 annual report campaign (``campaign_annual_2026``).
+
+    Idempotent:
+    1. Reads ``/portal/activity/tasks`` (or reuses ``tasks_payload``).
+    2. If hidden task ``annual_report`` is not yet completed/claimed, checks
+       ``/agreement/status``, posts ``/agreement`` if needed, and reports
+       ``annual_report_completed`` via ``POST /tasks/report`` (retrying once on
+       12330/12352 after agreeing).
+    3. Executes ``run_campaign_lottery`` for ``campaign_annual_2026`` with
+       ``drawn_pools`` deduplication.
+    """
+    camp = ANNUAL_REPORT_CAMPAIGN
+    if not _is_cn_personal_account(account):
+        return {
+            "ok": True,
+            "skipped": True,
+            "campaign": camp,
+            "completed": False,
+            "reported": False,
+            "claimed": 0,
+            "drawn": 0,
+            "prize": None,
+            "prizes": [],
+            "credit": 0,
+            "msg": _CN_PERSONAL_ONLY_MSG,
+        }
+
+    q = "?activity_code=" + urllib.parse.quote(camp, safe="")
+    if tasks_payload is None:
+        st, tp = _activity_portal_req(account, "GET", "/tasks" + q)
+        if st in (401, 403):
+            return {
+                "ok": False,
+                "skipped": False,
+                "campaign": camp,
+                "completed": False,
+                "reported": False,
+                "claimed": 0,
+                "drawn": 0,
+                "prize": None,
+                "prizes": [],
+                "credit": 0,
+                "msg": f"年度报告任务查询被拒（HTTP {st}）",
+            }
+        if st == 404 or tp.get("code") in (12331, 12302):
+            return {
+                "ok": True,
+                "skipped": True,
+                "campaign": camp,
+                "completed": False,
+                "reported": False,
+                "claimed": 0,
+                "drawn": 0,
+                "prize": None,
+                "prizes": [],
+                "credit": 0,
+                "msg": "年度报告活动已结束或未开放，已跳过",
+            }
+    else:
+        st, tp = 200, tasks_payload
+
+    row = {}
+    if st == 200 and tp.get("code") in (0, None):
+        for item in ((tp.get("data") or {}).get("progress") or []):
+            if isinstance(item, dict) and item.get("task_code") == ANNUAL_REPORT_TASK:
+                row = item
+                break
+
+    reported = False
+    completed = bool(row.get("completed_at") or row.get("claimed_at"))
+    claimed = 0
+
+    if not completed:
+        ast, ag = _activity_portal_req(account, "GET", "/agreement/status" + q)
+        agreed = (
+            ast == 200
+            and ag.get("code") in (0, None)
+            and bool((ag.get("data") or {}).get("agreed"))
+        )
+        if not agreed:
+            if not _campaign_agree(account, camp):
+                return {
+                    "ok": False,
+                    "skipped": False,
+                    "campaign": camp,
+                    "completed": False,
+                    "reported": False,
+                    "claimed": 0,
+                    "drawn": 0,
+                    "prize": None,
+                    "prizes": [],
+                    "credit": 0,
+                    "msg": "年度报告活动协议同意失败",
+                }
+        body = {
+            "event_id": str(uuid.uuid4()),
+            "event_code": ANNUAL_REPORT_EVENT_CODE,
+            "data": {},
+            "activity_code": camp,
+        }
+        rst, rp = _activity_portal_req(account, "POST", "/tasks/report", body)
+        rcode = rp.get("code")
+        if rcode in (12330, 12352):
+            if _campaign_agree(account, camp):
+                rst, rp = _activity_portal_req(account, "POST", "/tasks/report", body)
+                rcode = rp.get("code")
+        if rst == 200 and rcode in (0, None):
+            reported = True
+            completed = True
+            claimed += 1
+        elif rst == 404 or rcode in (12331, 12302):
+            return {
+                "ok": True,
+                "skipped": True,
+                "campaign": camp,
+                "completed": False,
+                "reported": False,
+                "claimed": 0,
+                "drawn": 0,
+                "prize": None,
+                "prizes": [],
+                "credit": 0,
+                "msg": "年度报告活动已结束，已跳过",
+            }
+        elif rcode in (12334, 12354, 12330, 12352):
+            return {
+                "ok": False,
+                "skipped": False,
+                "campaign": camp,
+                "completed": False,
+                "reported": False,
+                "claimed": 0,
+                "drawn": 0,
+                "prize": None,
+                "prizes": [],
+                "credit": 0,
+                "msg": f"年度报告上报被拒（code={rcode}）",
+            }
+        else:
+            err_detail = _sanitize_activity_text(
+                rp.get("msg") or rp.get("message") or rp.get("_error") or "", 60
+            )
+            _log(
+                f"annual report submit failed: HTTP {rst} code={rcode} {err_detail}"
+            )
+
+    lot = run_campaign_lottery(account, camp, drawn_pools=drawn_pools)
+    drawn = lot.get("drawn", 0)
+    claimed += drawn
+    prizes = lot.get("prizes") or []
+    prize_name = prizes[0]["prize"] if prizes else None
+    credit = lot.get("credit", 0)
+
+    parts = []
+    if reported:
+        parts.append("已完成年度报告")
+    elif completed:
+        parts.append("年度报告已完成")
+    if prize_name:
+        parts.append(f"抽中 {prize_name}")
+    msg = "，".join(parts) if parts else lot.get("msg") or "年度报告检查完成"
+    return {
+        "ok": bool(lot.get("ok", True)),
+        "skipped": False,
+        "campaign": camp,
+        "completed": completed,
+        "reported": reported,
+        "claimed": claimed,
+        "drawn": drawn,
+        "prize": prize_name,
+        "prizes": prizes,
+        "credit": credit,
+        "msg": msg,
+    }
+
+
+def _claim_activity_task(account, campaign_code, task_code):
+    """Claim a completed activity center task; retries once after agreeing on 12330/12352."""
+    path = (
+        f"/tasks/{urllib.parse.quote(task_code, safe='')}/claim"
+        f"?activity_code={urllib.parse.quote(campaign_code, safe='')}"
+    )
+    st, payload = _activity_portal_req(account, "POST", path, {})
+    code = payload.get("code")
+    if code in (12330, 12352):
+        if _campaign_agree(account, campaign_code):
+            st, payload = _activity_portal_req(account, "POST", path, {})
+            code = payload.get("code")
+    if st == 200 and code in (0, None):
+        return True, 0, ""
+    err = _sanitize_activity_text(
+        payload.get("msg") or payload.get("message") or f"HTTP {st} code={code}", 80
+    )
+    _log(f"activity task claim skipped [{campaign_code}/{task_code}]: {err}")
+    return False, code, err
+
+
+def _mark_activity_task_viewed(account, campaign_code, task_code):
+    """Mark a ``need_view`` activity center task as viewed without forging completion."""
+    path = (
+        f"/tasks/{urllib.parse.quote(task_code, safe='')}/viewed"
+        f"?activity_code={urllib.parse.quote(campaign_code, safe='')}"
+    )
+    st, payload = _activity_portal_req(account, "POST", path, {})
+    code = payload.get("code")
+    if code in (12330, 12352):
+        if _campaign_agree(account, campaign_code):
+            st, payload = _activity_portal_req(account, "POST", path, {})
+            code = payload.get("code")
+    return st == 200 and code in (0, None)
+
+
+def run_activity_campaigns(account):
+    """Auto-discover active WorkBuddy activity center campaigns, claim safe
+    completed tasks, run annual report, and execute deduplicated lottery draws.
+
+    Shared contract return shape:
+        ``{"ok": bool, "campaigns": list, "claimed": int, "msg": str}``
+    """
+    if not _is_cn_personal_account(account):
+        return {
+            "ok": True,
+            "campaigns": [],
+            "claimed": 0,
+            "msg": _CN_PERSONAL_ONLY_MSG,
+        }
+
+    codes = discover_activity_campaigns(account)
+    results = []
+    drawn_pools = set()
+    total_claimed = 0
+    total_credit = 0
+    auth_failed = False
+
+    for camp in codes:
+        q = "?activity_code=" + urllib.parse.quote(camp, safe="")
+        st, cfg = _activity_portal_req(account, "GET", "/config" + q)
+        if st in (401, 403):
+            auth_failed = True
+            results.append({
+                "code": camp,
+                "status": "error",
+                "claimed": 0,
+                "viewed": 0,
+                "prizes": [],
+                "credit": 0,
+                "msg": f"活动配置查询被拒（HTTP {st}）",
+            })
+            continue
+        cfg_code = cfg.get("code")
+        if (
+            st == 404
+            or cfg_code in (12331, 12302)
+            or (st == 400 and cfg_code == 1)
+        ):
+            results.append({
+                "code": camp,
+                "status": "ended",
+                "claimed": 0,
+                "viewed": 0,
+                "prizes": [],
+                "credit": 0,
+                "msg": "活动已结束或未开放",
+            })
+            continue
+        in_period = (
+            _campaign_in_period(cfg)
+            if (st == 200 and cfg_code in (0, None))
+            else None
+        )
+        if in_period is False:
+            results.append({
+                "code": camp,
+                "status": "skipped",
+                "claimed": 0,
+                "viewed": 0,
+                "prizes": [],
+                "credit": 0,
+                "msg": "不在活动期内（in_period=false）",
+            })
+            continue
+
+        tst, tp = _activity_portal_req(account, "GET", "/tasks" + q)
+        if tst in (401, 403):
+            auth_failed = True
+            results.append({
+                "code": camp,
+                "status": "error",
+                "claimed": 0,
+                "viewed": 0,
+                "prizes": [],
+                "credit": 0,
+                "msg": f"活动任务查询被拒（HTTP {tst}）",
+            })
+            continue
+        tcode_resp = tp.get("code")
+        if tst == 404 or tcode_resp in (12331, 12302):
+            results.append({
+                "code": camp,
+                "status": "ended",
+                "claimed": 0,
+                "viewed": 0,
+                "prizes": [],
+                "credit": 0,
+                "msg": "活动已结束或未开放",
+            })
+            continue
+
+        camp_claimed = 0
+        camp_viewed = 0
+        camp_credit = 0
+        camp_prizes = []
+
+        if tst == 200 and tcode_resp in (0, None):
+            data = tp.get("data") if isinstance(tp.get("data"), dict) else {}
+            prog_map = {
+                str(p.get("task_code") or ""): p
+                for p in (data.get("progress") or [])
+                if isinstance(p, dict) and p.get("task_code")
+            }
+            for task in data.get("tasks") or []:
+                if not isinstance(task, dict):
+                    continue
+                task_code = str(task.get("task_code") or "").strip()
+                if not task_code or not _campaign_code_ok(task_code):
+                    continue
+                if "enabled" in task and not task.get("enabled"):
+                    continue
+                if _campaign_task_is_paid(task):
+                    continue
+                prog = prog_map.get(task_code) or {}
+                if prog.get("claimed_at"):
+                    continue
+                if prog.get("completed_at"):
+                    ok_claim, _err_code, _err_msg = _claim_activity_task(
+                        account, camp, task_code
+                    )
+                    if ok_claim:
+                        camp_claimed += 1
+                        camp_credit += _safe_int(task.get("reward_credit"), 0)
+                elif task.get("need_view") and not prog.get("viewed_at"):
+                    if _mark_activity_task_viewed(account, camp, task_code):
+                        camp_viewed += 1
+
+        if camp == ANNUAL_REPORT_CAMPAIGN:
+            # Annual report campaign reporting & lottery are owned solely by
+            # run_annual_report_campaign so lottery is never double-drawn.
+            ar = run_annual_report_campaign(
+                account,
+                drawn_pools=drawn_pools,
+                tasks_payload=(
+                    tp if (tst == 200 and tcode_resp in (0, None)) else None
+                ),
+            )
+            camp_claimed += ar.get("claimed", 0)
+            camp_credit += ar.get("credit", 0)
+            camp_prizes.extend(p["prize"] for p in (ar.get("prizes") or []))
+            camp_msg = ar.get("msg") or "年度报告检查完成"
+            camp_status = "ended" if ar.get("skipped") else "active"
+        else:
+            lot = run_campaign_lottery(account, camp, drawn_pools=drawn_pools)
+            if not lot.get("ok") and not lot.get("drawn"):
+                auth_failed = True
+            camp_claimed += lot.get("drawn", 0)
+            camp_credit += lot.get("credit", 0)
+            camp_prizes.extend(p["prize"] for p in (lot.get("prizes") or []))
+            parts = []
+            if camp_claimed:
+                parts.append(f"领取 {camp_claimed} 项")
+            if camp_viewed:
+                parts.append(f"打点 {camp_viewed} 项")
+            if camp_prizes:
+                parts.append("奖品: " + ", ".join(camp_prizes))
+            camp_msg = "，".join(parts) if parts else "无可领奖励"
+            camp_status = "active"
+
+        total_claimed += camp_claimed
+        total_credit += camp_credit
+        results.append({
+            "code": camp,
+            "status": camp_status,
+            "claimed": camp_claimed,
+            "viewed": camp_viewed,
+            "prizes": camp_prizes,
+            "credit": camp_credit,
+            "msg": camp_msg,
+        })
+
+    if total_claimed > 0 and hasattr(account, "fetch_credits"):
+        try:
+            account.fetch_credits()
+        except Exception:
+            pass
+
+    active_count = sum(1 for r in results if r.get("status") == "active")
+    if total_claimed > 0:
+        credit_suffix = f"（+{total_credit} 积分）" if total_credit > 0 else ""
+        msg = (
+            f"活动中心完成：检查 {len(results)} 个活动，领取 {total_claimed} 项奖励"
+            f"{credit_suffix}"
+        )
+    elif auth_failed and active_count == 0:
+        msg = "活动中心查询鉴权失败，请检查账号登录态"
+    elif active_count == 0:
+        msg = "当前无进行中的活动，已跳过"
+    else:
+        msg = f"活动中心检查完成（{active_count} 个进行中，无可领奖励）"
+
+    return {
+        "ok": (not auth_failed) or total_claimed > 0,
+        "campaigns": results,
+        "claimed": total_claimed,
+        "msg": msg,
+    }
+
+
 def run_growth_tasks(account, gap=1.0, claim=True):
     """执行一次性 / 活动成长任务，不含任何每日福利副作用。
 
@@ -1945,6 +2816,21 @@ def run_growth_tasks(account, gap=1.0, claim=True):
     except Exception as exc:
         campaign_ok = False
         logs.append(f"! 运营活动任务执行异常: {exc}")
+
+    # 2d. 活动中心自动发现、年度报告与活动抽奖（独立容错，绝不中断主流程）
+    if claim:
+        try:
+            act_res = run_activity_campaigns(account)
+            act_credit = sum(
+                _safe_int(c.get("credit"), 0)
+                for c in (act_res.get("campaigns") or [])
+                if isinstance(c, dict)
+            )
+            total_earned += act_credit
+            if act_res.get("msg"):
+                logs.append(f"🎯 {act_res['msg']}")
+        except Exception as exc:
+            logs.append(f"! 活动中心任务执行异常: {_sanitize_activity_text(exc)}")
 
     # 3. 刷新积分余额。每日福利不在这里执行。
     account.fetch_credits()
@@ -2403,6 +3289,15 @@ def run_streak_bonus(account):
                 logs.append(f"完成成长抽奖 {drawn_count} 次")
     except Exception as exc:
         _log(f"lottery summary failed: {exc}")
+
+    # 4. 活动中心自动发现、年度报告与活动抽奖（每日例行容错，绝不中断连登闭环）
+    try:
+        if _is_cn_personal_account(account):
+            act_res = run_activity_campaigns(account)
+            if act_res.get("claimed", 0) > 0 and act_res.get("msg"):
+                logs.append(act_res["msg"])
+    except Exception as exc:
+        _log(f"activity campaigns failed: {_sanitize_activity_text(exc)}")
 
     msg = "; ".join(logs) if logs else "连登状态正常（无需兑换/无抽奖次数）"
     return {"ok": True, "logs": logs, "msg": msg}
