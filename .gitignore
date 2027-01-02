@@ -5,10 +5,12 @@ app/usage/
 app/accounts/
 app/subbridge-data/
 
-# Local deployment snapshots & server-specific diagnostics
+# Local deployment snapshots, maintainer notes & server-specific diagnostics
 metadata/
 unraid-compose/
 docs/phase0-baseline-report.md
+docs/MAINTENANCE.md
+docs/ECOSYSTEM.md
 
 # Local environment secrets & deploy overrides
 .env
